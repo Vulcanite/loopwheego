@@ -12,6 +12,8 @@ import { useToast } from "@/components/ui/use-toast"
 
 import {
   DEFAULT_DISTANCE_KM,
+  MAX_ROUTE_WAYPOINTS,
+  clampDuration,
   EXPLORER_CATEGORY_OPTIONS,
 } from "./route-controls/constants"
 import type { RouteControlsSession, RouteControlsState, StopDraft } from "./route-controls/types"
@@ -25,14 +27,12 @@ export type { RouteControlsSession, RouteControlsState, StopDraft } from "./rout
 
 interface RouteControlsProps {
   onRoutesGenerated: (routes: RouteResponse[], appMode: AppMode, session: RouteControlsSession) => void
-  onLoopStopsPlanned: (stops: [number, number][]) => void
   onAppModeChange?: (mode: AppMode) => void
   onStartLocationChange?: (location: [number, number]) => void
   availableExplorerCategories?: string[]
   state: RouteControlsState
   onStateChange: React.Dispatch<React.SetStateAction<RouteControlsState>>
   gpsLoading: boolean
-  outsideSingapore: boolean
   showRegionModal: boolean
   onUseGPS: () => void
   onDismissRegionModal: () => void
@@ -62,14 +62,12 @@ export function createDefaultRouteControlsState(): RouteControlsState {
 
 export function RouteControls({
   onRoutesGenerated,
-  onLoopStopsPlanned,
   onAppModeChange,
   onStartLocationChange,
   availableExplorerCategories,
   state,
   onStateChange,
   gpsLoading,
-  outsideSingapore,
   showRegionModal,
   onUseGPS,
   onDismissRegionModal,
@@ -156,22 +154,10 @@ export function RouteControls({
         waypoints: selectedStops.length > 0 ? selectedStops : undefined,
         start_lng: startLng,
         start_lat: startLat,
-        end_lng: endLng,
-        end_lat: endLat,
+        end_lng: routeType === "a2b" ? endLng : undefined,
+        end_lat: routeType === "a2b" ? endLat : undefined,
       }
-      const result = await api.generateRouteVariants({
-        start_lng: startLng,
-        start_lat: startLat,
-        distance_km: session.distance_km,
-        target_duration_minutes: session.target_duration_minutes,
-        appMode: session.appMode,
-        mode: session.mode,
-        routeType: session.routeType,
-        end_lng: endLng,
-        end_lat: endLat,
-        waypoints: session.waypoints,
-        poi_categories: session.poi_categories,
-      })
+      const result = await api.generateRouteVariants(session)
       if (result.routes.length === 0) {
         toast({
           title: "No routes generated",
@@ -180,8 +166,13 @@ export function RouteControls({
         })
         return
       }
-      onLoopStopsPlanned(routeType === "loop" ? selectedStops : [])
       onRoutesGenerated(result.routes, appMode, session)
+      if (result.places_unavailable) {
+        toast({
+          title: "Nearby places temporarily unavailable",
+          description: "Your route is ready. Try again later to see nearby places.",
+        })
+      }
     } catch (e) {
       toast({ title: "Could not generate route", description: formatAxiosError(e), variant: "destructive" })
     } finally {
@@ -198,7 +189,7 @@ export function RouteControls({
   }
 
   const handleAddStop = (): void => {
-    if (stops.length >= 3) return
+    if (stops.length >= MAX_ROUTE_WAYPOINTS) return
     updateStops((prev) => [...prev, { query: "", lng: null, lat: null }])
   }
 
@@ -239,7 +230,7 @@ export function RouteControls({
           onAppModeChange?.(m)
         }}
         onTransportChange={(next, nextDistanceKm) => {
-          updateState({ transport: next, distanceKm: nextDistanceKm })
+          updateState({ transport: next, distanceKm: nextDistanceKm, durationMin: clampDuration(next, durationMin) })
         }}
       />
 
@@ -261,18 +252,16 @@ export function RouteControls({
       <div className="mb-3">
         <div className="flex items-center justify-between mb-1.5">
           <SectionLabel>Start Point</SectionLabel>
-          {!outsideSingapore && (
-            <button
-              type="button"
-              onClick={onUseGPS}
-              disabled={gpsLoading || disabled}
-              className="flex items-center gap-1 text-[11px] transition-colors disabled:opacity-40"
-              style={{ color: "var(--red)" }}
-            >
-              {gpsLoading ? <Loader2 size={11} className="animate-spin" /> : <Navigation size={11} />}
-              Use GPS
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onUseGPS}
+            disabled={gpsLoading || disabled}
+            className="flex items-center gap-1 text-[11px] transition-colors disabled:opacity-40"
+            style={{ color: "var(--red)" }}
+          >
+            {gpsLoading ? <Loader2 size={11} className="animate-spin" /> : <Navigation size={11} />}
+            Use GPS
+          </button>
         </div>
         <PlaceSearch
           query={startLabel}

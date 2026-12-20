@@ -7,6 +7,7 @@ import {
   MAX_WALK_DURATION,
   MAX_WALK_KM,
   MIN_DISTANCE_KM,
+  MIN_DURATION,
 } from "./constants"
 import { SectionLabel } from "./SectionLabel"
 import type { ExplorerTargetMode } from "./types"
@@ -129,9 +130,9 @@ export function DistancePanel({
               </span>
             </div>
             <Slider
-              min={15}
+              min={MIN_DURATION[transport]}
               max={maxDuration}
-              step={15}
+              step={1}
               value={[durationMin]}
               disabled={disabled}
               onValueChange={(v) => {
@@ -140,7 +141,7 @@ export function DistancePanel({
               }}
             />
             <div className="flex justify-between mt-1 text-[10px]" style={{ color: "var(--fg-faint)" }}>
-              <span>15 min</span><span>{Math.floor(maxDuration / 60)} hr</span>
+              <span>{MIN_DURATION[transport]} min</span><span>{Math.floor(maxDuration / 60)} hr</span>
             </div>
           </div>
         )}

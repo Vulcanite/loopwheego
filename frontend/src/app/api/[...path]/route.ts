@@ -4,6 +4,13 @@ export const dynamic = "force-dynamic"
 export const runtime = "nodejs"
 export const maxDuration = 60
 
+// Includes headroom for 10,000 GPX track points.
+const MAX_BODY_BYTES = 1024 * 1024
+const UPSTREAM_TIMEOUT_MS: Record<string, number> = {
+  "geocode/search": 9_000,
+  "places/suggested": 12_000,
+  "routes/export/gpx": 12_000,
+}
 const PROXY_HEADER = "X-LoopWheeGo-Proxy-Token"
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "content-disposition"] as const
 
@@ -26,8 +33,8 @@ function apiError(detail: string, status: number): Response {
 
 function getBackendConfig(): { baseUrl: string; token: string } | null {
   const baseUrl = process.env.BACKEND_API_BASE_URL?.replace(/\/$/, "")
-  const token = process.env.API_PROXY_SECRET
-  if (!baseUrl || !token) return null
+  const token = process.env.API_PROXY_SECRET?.trim()
+  if (!baseUrl || !token || token === "replace_with_a_long_random_secret") return null
   return { baseUrl, token }
 }
 
@@ -63,11 +70,38 @@ async function proxyToBackend(request: NextRequest, context: RouteContext): Prom
     cache: "no-store",
   }
 
-  if (method !== "GET" && method !== "HEAD") {
-    init.body = await request.arrayBuffer()
+  if (method === "POST") {
+    if (Number(request.headers.get("content-length")) > MAX_BODY_BYTES) {
+      return apiError("Request too large.", 413)
+    }
+    const reader = request.body?.getReader()
+    if (reader) {
+      let size = 0
+      const chunks: Uint8Array[] = []
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        size += value.byteLength
+        if (size > MAX_BODY_BYTES) {
+          void reader.cancel().catch(() => {})
+          return apiError("Request too large.", 413)
+        }
+        chunks.push(value)
+      }
+      init.body = Buffer.concat(chunks, size)
+    }
   }
 
-  const upstream = await fetch(backendUrl, init)
+  const timeout = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS[backendPath] ?? 40_000)
+  init.signal = AbortSignal.any([request.signal, timeout])
+  let upstream: Response
+  try {
+    upstream = await fetch(backendUrl, init)
+  } catch {
+    if (request.signal.aborted) return apiError("Request cancelled.", 499)
+    if (timeout.aborted) return apiError("Request timed out. Please try again.", 504)
+    return apiError("Service unavailable. Please try again.", 502)
+  }
   const responseHeaders = new Headers()
   for (const header of FORWARDED_RESPONSE_HEADERS) {
     const value = upstream.headers.get(header)

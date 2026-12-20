@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { Download, Clock, MapPin, ChevronDown, Plus, X } from "lucide-react"
 
 import { DesktopExplorerOverlay } from "@/components/explorer/DesktopExplorerOverlay"
@@ -18,7 +18,7 @@ import { RouteVariantPicker } from "@/components/shared/RouteVariantPicker"
 import { BottomSheet } from "@/components/mobile/BottomSheet"
 import { MobileRouteCards } from "@/components/mobile/MobileRouteCards"
 import type { AppMode, RouteResponse } from "@/types/route"
-import { api, formatAxiosError } from "@/services/api"
+import { api, formatAxiosError, formatExportError, ROUTE_TIMEOUT_MS } from "@/services/api"
 import { useToast } from "@/components/ui/use-toast"
 import type { POI } from "@/types/poi"
 import { formatPOICategory } from "@/lib/poiPresentation"
@@ -26,18 +26,15 @@ import { selectDistributedPlaces } from "@/lib/geo"
 import { useMapState } from "@/hooks/useMapState"
 import { useRouteState, type RouteSession } from "@/hooks/useRouteState"
 
-const EXPLORER_CATEGORY_OPTIONS = [
-  "parks",
-  "nature",
-  "waterfront",
-  "monuments",
-  "heritage",
-  "museums",
-  "viewpoints",
-  "hawker_centres",
-  "cafes",
-  "arts",
-]
+import { EXPLORER_CATEGORY_OPTIONS } from "@/components/shared/route-controls/constants"
+
+const desktopQuery = "(min-width: 768px)"
+
+function subscribeToLayout(callback: () => void) {
+  const query = window.matchMedia(desktopQuery)
+  query.addEventListener("change", callback)
+  return () => query.removeEventListener("change", callback)
+}
 
 export function Home(): JSX.Element {
   const { toast } = useToast()
@@ -46,7 +43,10 @@ export function Home(): JSX.Element {
   const geolocationRequestedRef = useRef(false)
   const [plannerState, setPlannerState] = useState<RouteControlsState>(() => createDefaultRouteControlsState())
   const [gpsLoading, setGpsLoading] = useState(false)
-  const [outsideSingapore, setOutsideSingapore] = useState(false)
+  const desktop = useSyncExternalStore(subscribeToLayout, () => window.matchMedia(desktopQuery).matches, () => false)
+  const addingStop = useRef(false)
+  const [placesFailed, setPlacesFailed] = useState(false)
+  const [retryPlaces, setRetryPlaces] = useState(0)
   const [showRegionModal, setShowRegionModal] = useState(false)
   const {
     state: {
@@ -143,7 +143,7 @@ export function Home(): JSX.Element {
         ? { top: 92, right: 28, bottom: 250, left: 28 }
         : { top: 92, right: 28, bottom: 120, left: 28 }
   ), [sheetState])
-  const desktopExplorerOverlayVisible = Boolean(activeRoute && activeRoute.pois.length > 0 && activeAppMode === "explorer" && !isLoading)
+  const desktopExplorerOverlayVisible = desktop && Boolean(activeRoute && activeRoute.pois.length > 0 && activeAppMode === "explorer" && !isLoading)
   const desktopFitPadding = useMemo(() => (
     desktopExplorerOverlayVisible
       ? { top: 70, right: 80, bottom: 150, left: 80 }
@@ -169,11 +169,9 @@ export function Home(): JSX.Element {
   const applyGeolocationPosition = useCallback((position: GeolocationPosition): void => {
     const { latitude, longitude } = position.coords
     if (isWithinSingaporeBounds(latitude, longitude)) {
-      setOutsideSingapore(false)
       setPlannerStart(longitude, latitude, `My Location (${latitude.toFixed(4)}, ${longitude.toFixed(4)})`)
       return
     }
-    setOutsideSingapore(true)
     setShowRegionModal(true)
     applyDefaultStart()
   }, [setPlannerStart, applyDefaultStart])
@@ -183,7 +181,6 @@ export function Home(): JSX.Element {
       toast({ title: "GPS unavailable", description: "Your browser doesn't support geolocation.", variant: "destructive" })
       return
     }
-    if (outsideSingapore) return
     setGpsLoading(true)
     navigator.geolocation.getCurrentPosition(
       (position) => {
@@ -197,7 +194,7 @@ export function Home(): JSX.Element {
       },
       { timeout: 8000 }
     )
-  }, [applyGeolocationPosition, outsideSingapore, toast, applyDefaultStart])
+  }, [applyGeolocationPosition, toast, applyDefaultStart])
 
   useEffect(() => {
     isMountedRef.current = true
@@ -232,6 +229,7 @@ export function Home(): JSX.Element {
     explorerPlacesRequestRef.current = api.getSuggestedPlaces()
       .then((places) => {
         if (!isMountedRef.current) return
+        setPlacesFailed(places.length === 0)
         setCachedExplorerPlaces(places)
         const categories = Array.from(new Set(places.map((place) => place.category)))
         if (categories.includes("monuments")) {
@@ -242,12 +240,12 @@ export function Home(): JSX.Element {
       })
       .catch(() => {
         if (!isMountedRef.current) return
-        setCachedExplorerPlaces([])
+        setPlacesFailed(true)
       })
       .finally(() => {
         explorerPlacesRequestRef.current = null
       })
-  }, [activeAppMode, cachedExplorerPlaces.length, setCachedExplorerPlaces, setExplorerPreviewCategories])
+  }, [activeAppMode, retryPlaces, cachedExplorerPlaces.length, setCachedExplorerPlaces, setExplorerPreviewCategories])
 
   const handleRoutesGenerated = (newRoutes: RouteResponse[], appMode: AppMode, session?: RouteSession) => {
     markGenerated(newRoutes, appMode, session)
@@ -255,7 +253,11 @@ export function Home(): JSX.Element {
   }
 
   const handleAddWaypointToRoute = useCallback(async (lng: number, lat: number, poiId: string): Promise<void> => {
-    if (!activeSession || activeAppMode !== "explorer") return
+    if (!activeSession || activeAppMode !== "explorer" || isLoading || addingStop.current) return
+    if (addedPOIIds.has(poiId) || activeSession.waypoints?.some(([x, y]) => x === lng && y === lat)) {
+      toast({ title: "This place is already on your route" })
+      return
+    }
     const newWaypoints: [number, number][] = [...(activeSession.waypoints ?? []), [lng, lat]]
     if (newWaypoints.length > MAX_ROUTE_WAYPOINTS) {
       toast({
@@ -266,33 +268,28 @@ export function Home(): JSX.Element {
       return
     }
     const updatedSession: RouteSession = { ...activeSession, waypoints: newWaypoints }
+    addingStop.current = true
     setIsLoading(true)
     try {
-      const result = await api.generateRouteVariants({
-        start_lng: updatedSession.start_lng,
-        start_lat: updatedSession.start_lat,
-        end_lng: updatedSession.end_lng,
-        end_lat: updatedSession.end_lat,
-        appMode: updatedSession.appMode,
-        mode: updatedSession.mode,
-        routeType: updatedSession.routeType,
-        distance_km: updatedSession.distance_km,
-        target_duration_minutes: updatedSession.target_duration_minutes,
-        poi_categories: updatedSession.poi_categories,
-        waypoints: newWaypoints,
-        max_routes: 1,
-      })
+      const result = await api.generateRouteVariants({ ...updatedSession, max_routes: 1 })
       if (result.routes.length === 0) {
         toast({ title: "Could not add stop", description: "No route found through that point.", variant: "destructive" })
         return
       }
       markWaypointAdded(result.routes, updatedSession, poiId, newWaypoints)
+      if (result.places_unavailable) {
+        toast({
+          title: "Nearby places temporarily unavailable",
+          description: "Your stop was added. Try again later to see nearby places.",
+        })
+      }
     } catch (e) {
       toast({ title: "Could not add stop", description: formatAxiosError(e), variant: "destructive" })
     } finally {
+      addingStop.current = false
       setIsLoading(false)
     }
-  }, [activeSession, activeAppMode, toast, setIsLoading, markWaypointAdded])
+  }, [activeSession, activeAppMode, isLoading, addedPOIIds, toast, setIsLoading, markWaypointAdded])
 
   const handleAppModeChange = useCallback((mode: AppMode) => {
     if (mode === activeAppMode) return
@@ -314,10 +311,6 @@ export function Home(): JSX.Element {
 
   const handleSelectVariant = (idx: number) => {
     selectVariant(idx)
-  }
-
-  const handleSelectPOI = (id: string) => {
-    togglePOI(id)
   }
 
   const handleSheetHandleTap = () => {
@@ -359,19 +352,83 @@ export function Home(): JSX.Element {
       a.href = url
       a.download = filename
       a.click()
-      URL.revokeObjectURL(url)
+      window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
     } catch (e) {
-      toast({ title: "GPX export failed", description: formatAxiosError(e), variant: "destructive" })
+      toast({ title: "GPX export failed", description: await formatExportError(e), variant: "destructive" })
     }
   }
 
+  const controls = (
+    <RouteControls
+      onRoutesGenerated={handleRoutesGenerated}
+      onAppModeChange={handleAppModeChange}
+      onStartLocationChange={setStartLocation}
+      availableExplorerCategories={availableExplorerCategories}
+      state={plannerState}
+      onStateChange={setPlannerState}
+      gpsLoading={gpsLoading}
+      showRegionModal={showRegionModal}
+      onUseGPS={handleUseGPS}
+      onDismissRegionModal={() => setShowRegionModal(false)}
+      isLoading={isLoading}
+      setIsLoading={setIsLoading}
+      hasRoutes={routes.length > 0}
+    />
+  )
+
   return (
     <div className="flex-1 flex overflow-hidden font-body">
+      {desktop && <aside
+        className="hidden md:flex w-[380px] shrink-0 flex-col overflow-y-auto"
+        style={{ background: "var(--surface)", borderRight: "1px solid var(--sidebar-border)", zIndex: 10 }}
+      >
+        {controls}
 
-      {/* ══════════════════════════════════════════
-          MOBILE LAYOUT  (< md)
-      ══════════════════════════════════════════ */}
-      <div className="md:hidden relative flex-1">
+        {routes.length > 0 && !isLoading && (
+          <div className="relative z-10 animate-fade-up">
+            <RouteVariantPicker
+              routes={routes}
+              activeIdx={activeRouteIdx}
+              appMode={activeAppMode}
+              onSelect={handleSelectVariant}
+            />
+          </div>
+        )}
+
+        {activeRoute && !isLoading && (
+          <div className="px-5 py-3 flex items-center gap-4 animate-fade-up" style={{ background: "var(--scrim)", borderTop: "1px solid var(--app-border)" }}>
+            <div className="flex items-center gap-1.5 text-xs" style={{ color: "var(--fg-muted)" }}>
+              <MapPin size={12} style={{ color: "var(--red)" }} />
+              <span className="font-semibold" style={{ color: "var(--fg)" }}>{activeRoute.distance_km.toFixed(1)}</span> km
+            </div>
+            <div className="w-px h-3" style={{ background: "var(--border-mid)" }} />
+            <div className="flex items-center gap-1.5 text-xs" style={{ color: "var(--fg-muted)" }}>
+              <Clock size={12} style={{ color: "var(--red)" }} />
+              <span className="font-semibold" style={{ color: "var(--fg)" }}>{activeRoute.duration_minutes}</span> min
+            </div>
+            <div className="w-px h-3" style={{ background: "var(--border-mid)" }} />
+            <div className="text-xs" style={{ color: "var(--fg-muted)" }}>
+              <span className="font-semibold" style={{ color: "var(--fg)" }}>
+                {activeAppMode === "explorer" ? activeRoute.pois.length : plannedStops.length}
+              </span> {activeAppMode === "explorer" ? "POIs" : "stops"}
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleExport()}
+              className="ml-auto flex items-center gap-1.5 text-xs transition-colors py-1 px-2 rounded-md"
+              style={{ color: "var(--fg-faint)" }}
+              onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.color = "var(--fg)"; (e.currentTarget as HTMLElement).style.background = "var(--pill-hover)" }}
+              onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.color = "var(--fg-faint)"; (e.currentTarget as HTMLElement).style.background = "transparent" }}
+            >
+              <Download size={12} /> GPX
+            </button>
+          </div>
+        )}
+
+      </aside>}
+
+      <main className="relative flex-1 overflow-hidden">
+        <LoadingOverlay visible={isLoading} timeoutSecs={ROUTE_TIMEOUT_MS / 1000} />
         <MapView
           routeData={activeRoute}
           plannedStops={plannedStops}
@@ -379,15 +436,14 @@ export function Home(): JSX.Element {
           focusLocation={startLocation}
           onViewportChange={setExplorerViewport}
           selectedPOI={selectedPOI}
-          onSelectPOI={handleSelectPOI}
-          onMapTap={handleMobileMapTap}
-          fitPadding={mobileFitPadding}
+          onSelectPOI={togglePOI}
+          onMapTap={desktop ? undefined : handleMobileMapTap}
+          fitPadding={desktop ? desktopFitPadding : mobileFitPadding}
           fitTrigger={fitTrigger}
-          poiPopupMode="none"
-          addedPOIIds={addedPOIIds}
+          selectedPOIFocusOffset={desktopExplorerOverlayVisible ? [0, -68] : [0, 0]}
         />
 
-        {activeAppMode === "explorer" && activeRoute && selectedRoutePOI && (
+        {!desktop && activeAppMode === "explorer" && activeRoute && selectedRoutePOI && (
           <div
             className="absolute left-4 right-4 z-30 animate-fade-up"
             style={{ bottom: sheetState === "routes" ? "200px" : "96px" }}
@@ -449,19 +505,31 @@ export function Home(): JSX.Element {
                 <button
                   type="button"
                   onClick={() => void handleAddWaypointToRoute(selectedRoutePOI.lng, selectedRoutePOI.lat, selectedRoutePOI.id)}
-                  disabled={!canAddRouteWaypoint}
+                  disabled={isLoading || !canAddRouteWaypoint}
                   className="inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
                   style={{ background: "var(--red)", boxShadow: canAddRouteWaypoint ? "0 8px 24px var(--red-glow)" : "none" }}
                 >
                   <Plus size={14} />
-                  {canAddRouteWaypoint ? "Add to Route" : "Stop Limit Reached"}
+                  {isLoading ? "Adding…" : canAddRouteWaypoint ? "Add to Route" : "Stop Limit Reached"}
                 </button>
               )}
             </div>
           </div>
         )}
 
-        {activeAppMode === "explorer" && !activeRoute && explorerMapCategories.length > 0 && (
+        {activeAppMode === "explorer" && !activeRoute && placesFailed && (
+          <button
+            className="absolute left-4 top-4 z-20 rounded-lg px-4 py-3 text-sm"
+            style={{ background: "var(--surface)", color: "var(--fg)" }}
+            onClick={() => {
+              setPlacesFailed(false)
+              setRetryPlaces((count) => count + 1)
+            }}
+          >
+            Couldn’t load places. Retry
+          </button>
+        )}
+        {activeAppMode === "explorer" && !activeRoute && !placesFailed && explorerMapCategories.length > 0 && (
           <div className="absolute left-4 top-4 z-20">
             <div className="relative">
               <button
@@ -523,7 +591,7 @@ export function Home(): JSX.Element {
           </div>
         )}
 
-        {activeRoute && !isLoading && !selectedRoutePOI && (explorerViewport?.zoom ?? 0) > 14 && (
+        {!desktop && activeRoute && !isLoading && !selectedRoutePOI && (explorerViewport?.zoom ?? 0) > 14 && (
           <button
             type="button"
             onClick={bumpFitTrigger}
@@ -541,7 +609,7 @@ export function Home(): JSX.Element {
           </button>
         )}
 
-        {sheetState === "idle" && !isLoading && (
+        {!desktop && sheetState === "idle" && !isLoading && (
           <button
             type="button"
             onClick={() => setSheetState("controls")}
@@ -557,25 +625,9 @@ export function Home(): JSX.Element {
           </button>
         )}
 
-        <BottomSheet state={sheetState} onHandleTap={handleSheetHandleTap}>
+        {!desktop && <BottomSheet state={sheetState} onHandleTap={handleSheetHandleTap}>
           <div className={sheetState === "routes" ? "hidden" : "block"}>
-            <RouteControls
-              onRoutesGenerated={handleRoutesGenerated}
-              onLoopStopsPlanned={() => undefined}
-              onAppModeChange={handleAppModeChange}
-              onStartLocationChange={setStartLocation}
-              availableExplorerCategories={availableExplorerCategories}
-              state={plannerState}
-              onStateChange={setPlannerState}
-              gpsLoading={gpsLoading}
-              outsideSingapore={outsideSingapore}
-              showRegionModal={showRegionModal}
-              onUseGPS={handleUseGPS}
-              onDismissRegionModal={() => setShowRegionModal(false)}
-              isLoading={isLoading}
-              setIsLoading={setIsLoading}
-              hasRoutes={routes.length > 0}
-            />
+            {controls}
           </div>
           <div className={sheetState === "routes" ? "block" : "hidden"}>
             <MobileRouteCards
@@ -586,163 +638,18 @@ export function Home(): JSX.Element {
               onExport={() => void handleExport()}
             />
           </div>
-        </BottomSheet>
-      </div>
+        </BottomSheet>}
 
-      {/* ══════════════════════════════════════════
-          DESKTOP LAYOUT  (≥ md)
-      ══════════════════════════════════════════ */}
-      <aside
-        className="hidden md:flex w-[380px] shrink-0 flex-col overflow-y-auto"
-        style={{ background: "var(--surface)", borderRight: "1px solid var(--sidebar-border)", zIndex: 10 }}
-      >
-        <RouteControls
-          onRoutesGenerated={handleRoutesGenerated}
-          onLoopStopsPlanned={() => undefined}
-          onAppModeChange={handleAppModeChange}
-          onStartLocationChange={setStartLocation}
-          availableExplorerCategories={availableExplorerCategories}
-          state={plannerState}
-          onStateChange={setPlannerState}
-          gpsLoading={gpsLoading}
-          outsideSingapore={outsideSingapore}
-          showRegionModal={showRegionModal}
-          onUseGPS={handleUseGPS}
-          onDismissRegionModal={() => setShowRegionModal(false)}
-          isLoading={isLoading}
-          setIsLoading={setIsLoading}
-          hasRoutes={routes.length > 0}
-        />
-
-        {routes.length > 0 && !isLoading && (
-          <div className="relative z-10 animate-fade-up">
-            <RouteVariantPicker
-              routes={routes}
-              activeIdx={activeRouteIdx}
-              appMode={activeAppMode}
-              onSelect={handleSelectVariant}
-            />
-          </div>
-        )}
-
-        {activeRoute && !isLoading && (
-          <div className="px-5 py-3 flex items-center gap-4 animate-fade-up" style={{ background: "var(--scrim)", borderTop: "1px solid var(--app-border)" }}>
-            <div className="flex items-center gap-1.5 text-xs" style={{ color: "var(--fg-muted)" }}>
-              <MapPin size={12} style={{ color: "var(--red)" }} />
-              <span className="font-semibold" style={{ color: "var(--fg)" }}>{activeRoute.distance_km.toFixed(1)}</span> km
-            </div>
-            <div className="w-px h-3" style={{ background: "var(--border-mid)" }} />
-            <div className="flex items-center gap-1.5 text-xs" style={{ color: "var(--fg-muted)" }}>
-              <Clock size={12} style={{ color: "var(--red)" }} />
-              <span className="font-semibold" style={{ color: "var(--fg)" }}>{activeRoute.duration_minutes}</span> min
-            </div>
-            <div className="w-px h-3" style={{ background: "var(--border-mid)" }} />
-            <div className="text-xs" style={{ color: "var(--fg-muted)" }}>
-              <span className="font-semibold" style={{ color: "var(--fg)" }}>
-                {activeAppMode === "explorer" ? activeRoute.pois.length : plannedStops.length}
-              </span> {activeAppMode === "explorer" ? "POIs" : "stops"}
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleExport()}
-              className="ml-auto flex items-center gap-1.5 text-xs transition-colors py-1 px-2 rounded-md"
-              style={{ color: "var(--fg-faint)" }}
-              onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.color = "var(--fg)"; (e.currentTarget as HTMLElement).style.background = "var(--pill-hover)" }}
-              onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.color = "var(--fg-faint)"; (e.currentTarget as HTMLElement).style.background = "transparent" }}
-            >
-              <Download size={12} /> GPX
-            </button>
-          </div>
-        )}
-
-      </aside>
-
-      <main className="hidden md:relative md:flex md:flex-1 md:overflow-hidden">
-        <LoadingOverlay visible={isLoading} />
-        {activeAppMode === "explorer" && !activeRoute && explorerMapCategories.length > 0 && (
-          <div className="absolute left-5 top-5 z-20">
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setIsExplorerBrowseOpen((prev) => !prev)}
-                className="flex items-center gap-2 rounded-full px-4 py-2.5 text-sm font-medium backdrop-blur-md"
-                style={{
-                  background: "var(--map-float-bg)",
-                  border: "1px solid var(--map-float-border)",
-                  color: "var(--map-float-fg)",
-                  boxShadow: "0 10px 30px rgba(0,0,0,0.12)",
-                }}
-              >
-                Browse POIs
-                <span className="rounded-full px-2 py-0.5 text-[11px]" style={{ background: "var(--map-float-chip)" }}>
-                  {explorerPreviewCategories.length > 0
-                    ? explorerPreviewCategories.map((category) => formatPOICategory(category)).join(", ")
-                    : "None"}
-                </span>
-                <ChevronDown size={14} style={{ transform: isExplorerBrowseOpen ? "rotate(180deg)" : "rotate(0deg)", transition: "transform 160ms ease" }} />
-              </button>
-              {isExplorerBrowseOpen && (
-                <div
-                  className="mt-2 w-[240px] rounded-2xl p-3 backdrop-blur-md"
-                  style={{
-                    background: "var(--map-float-panel-bg)",
-                    border: "1px solid var(--map-float-border)",
-                    boxShadow: "0 12px 36px rgba(0,0,0,0.14)",
-                  }}
-                >
-                  <p className="mb-2 text-[11px] uppercase tracking-widest" style={{ color: "var(--map-float-muted)" }}>
-                    Preview Categories
-                  </p>
-                  <p className="mb-3 text-[11px]" style={{ color: "var(--map-float-subtle)" }}>
-                    Select up to three categories.
-                  </p>
-                  <div className="flex flex-col gap-2">
-                    {explorerMapCategories.map((category) => {
-                      const active = explorerPreviewCategories.includes(category)
-                      return (
-                        <button
-                          key={category}
-                          type="button"
-                          onClick={() => toggleExplorerPreviewCategory(category)}
-                          className="rounded-xl px-3 py-2 text-left text-sm transition-all"
-                          style={{
-                            background: active ? "var(--red)" : "var(--map-float-option-bg)",
-                            color: active ? "#fff" : "var(--map-float-fg)",
-                          }}
-                        >
-                          {formatPOICategory(category)}
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-        <MapView
-          routeData={activeRoute}
-          plannedStops={plannedStops}
-          explorerPreviewPOIs={explorerPreviewPOIs}
-          focusLocation={startLocation}
-          onViewportChange={setExplorerViewport}
-          selectedPOI={selectedPOI}
-          onSelectPOI={handleSelectPOI}
-          fitPadding={desktopFitPadding}
-          poiPopupMode="none"
-          selectedPOIFocusOffset={desktopExplorerOverlayVisible ? [0, -68] : [0, 0]}
-          addedPOIIds={addedPOIIds}
-        />
-        {activeRoute && activeRoute.pois.length > 0 && activeAppMode === "explorer" && !isLoading && (
+        {desktopExplorerOverlayVisible && activeRoute && (
           <DesktopExplorerOverlay
             routeData={activeRoute}
             selectedPOI={selectedPOI}
             plannedStopsCount={plannedStops.length}
-            onSelectPOI={handleSelectPOI}
+            onSelectPOI={togglePOI}
             onAddWaypoint={(lng, lat, poiId) => void handleAddWaypointToRoute(lng, lat, poiId)}
             onExport={() => void handleExport()}
             addedPOIIds={addedPOIIds}
-            canAddWaypoint={canAddRouteWaypoint}
+            canAddWaypoint={canAddRouteWaypoint && !isLoading}
           />
         )}
       </main>
