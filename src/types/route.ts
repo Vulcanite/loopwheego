@@ -36,6 +36,7 @@ export interface POIDiscoveryRequest {
 
 export interface MultiRouteResponse {
   routes: RouteResponse[]
+  places_unavailable?: boolean
 }
 
 export interface GPXRequest {

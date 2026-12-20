@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
+import { useToast } from "@/components/ui/use-toast"
+import { isWithinSingaporeBounds } from "./route-controls/constants"
 import { api } from "@/services/api"
 
 interface NominatimResult {
@@ -37,12 +39,13 @@ export function PlaceSearch({
   placeholder = "Search address, place, or postcode…",
   disabled = false,
 }: PlaceSearchProps): JSX.Element {
+  const { toast } = useToast()
   const [results, setResults] = useState<NominatimResult[]>([])
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
 
   const abortRef = useRef<AbortController | null>(null)
-  const requestIdRef = useRef(0)
+  const resultsId = useId()
   const blurTimeoutRef = useRef<number | null>(null)
 
   const canSearch = useMemo(
@@ -143,23 +146,20 @@ export function PlaceSearch({
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
-    const currentRequestId = ++requestIdRef.current
 
     setLoading(true)
 
     try {
       const data = await api.searchPlaces(normalized, controller.signal) as NominatimResult[]
 
-      if (currentRequestId === requestIdRef.current) {
+      if (!controller.signal.aborted) {
         const cleaned = dedupe(data ?? [])
         const sorted = sortResults(cleaned, normalized)
         setResults(sorted)
         setLoading(false)
       }
-    } catch (error) {
-      if ((error as Error).name === "AbortError") return
-
-      if (currentRequestId === requestIdRef.current) {
+    } catch {
+      if (!controller.signal.aborted) {
         setResults([])
         setLoading(false)
       }
@@ -173,12 +173,12 @@ export function PlaceSearch({
 
     return () => {
       window.clearTimeout(t)
+      abortRef.current?.abort()
     }
   }, [runSearch])
 
   useEffect(() => {
     return () => {
-      abortRef.current?.abort()
       clearBlurTimeout()
     }
   }, [])
@@ -214,6 +214,8 @@ export function PlaceSearch({
           border: "1px solid var(--border-mid)",
           color: "var(--fg)",
         }}
+        role="combobox"
+        aria-controls={showDropdown ? resultsId : undefined}
         aria-expanded={showDropdown}
         aria-autocomplete="list"
         aria-haspopup="listbox"
@@ -228,6 +230,7 @@ export function PlaceSearch({
             maxHeight: "280px",
             zIndex: 200,
           }}
+          id={resultsId}
           role="listbox"
         >
           {loading ? (
@@ -265,6 +268,10 @@ export function PlaceSearch({
                     onMouseDown={(e) => {
                       e.preventDefault()
                       clearBlurTimeout()
+                      if (!isWithinSingaporeBounds(lat, lng)) {
+                        toast({ title: "LoopWheeGo currently supports Singapore only.", variant: "destructive" })
+                        return
+                      }
                       onPlaceSelected(lng, lat, label)
                       setOpen(false)
                     }}

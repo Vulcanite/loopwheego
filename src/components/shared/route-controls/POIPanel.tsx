@@ -4,6 +4,7 @@ import { PlaceSearch } from "@/components/shared/PlaceSearch"
 import { formatPOICategory } from "@/lib/poiPresentation"
 import type { AppMode, RouteType } from "@/types/route"
 
+import { MAX_ROUTE_WAYPOINTS } from "./constants"
 import { SectionLabel } from "./SectionLabel"
 import type { StopDraft } from "./types"
 
@@ -94,7 +95,7 @@ export function StopsPanel({
         <button
           type="button"
           onClick={onAddStop}
-          disabled={disabled || stops.length >= 3}
+          disabled={disabled || stops.length >= MAX_ROUTE_WAYPOINTS}
           className="flex items-center gap-1 text-[11px] transition-colors disabled:opacity-40"
           style={{ color: "var(--red)" }}
         >
@@ -105,7 +106,7 @@ export function StopsPanel({
 
       {stops.length === 0 ? (
         <p className="text-xs leading-relaxed" style={{ color: "var(--fg-faint)" }}>
-          Add up to 3 stops before generating a loop route.
+          Add up to {MAX_ROUTE_WAYPOINTS} stops before generating a loop route.
         </p>
       ) : (
         <div className="flex flex-col gap-2.5">

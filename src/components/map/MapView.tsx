@@ -1,6 +1,7 @@
 import maplibregl from "maplibre-gl"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
+import { SG_BOUNDS } from "@/components/shared/route-controls/constants"
 import { ExplorerPreviewMarker } from "@/components/map/ExplorerPreviewMarker"
 import { FocusLocationMarker } from "@/components/map/FocusLocationMarker"
 import { POIMarker } from "@/components/map/POIMarker"
@@ -26,15 +27,13 @@ interface MapViewProps {
   onMapTap?: () => void
   fitPadding?: { top: number; right: number; bottom: number; left: number }
   fitTrigger?: number
-  poiPopupMode?: "none" | "hover" | "sticky"
   minRoutePoiZoom?: number
   selectedPOIFocusOffset?: [number, number]
-  addedPOIIds?: Set<string>
 }
 
 const SINGAPORE_BOUNDS: [[number, number], [number, number]] = [
-  [103.6, 1.13], // Southwest coordinates
-  [104.05, 1.48] // Northeast coordinates
+  [SG_BOUNDS.minLng, SG_BOUNDS.minLat], // Southwest coordinates
+  [SG_BOUNDS.maxLng, SG_BOUNDS.maxLat] // Northeast coordinates
 ];
 
 const MAPTILER_KEY = (process.env.NEXT_PUBLIC_MAPTILER_KEY ?? "").trim()
@@ -68,10 +67,8 @@ export function MapView({
   onMapTap,
   fitPadding,
   fitTrigger,
-  poiPopupMode = "sticky",
   minRoutePoiZoom = 12,
   selectedPOIFocusOffset = [0, 0],
-  addedPOIIds,
 }: MapViewProps): JSX.Element {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
@@ -81,8 +78,6 @@ export function MapView({
   const [routePOIsVisible, setRoutePOIsVisible] = useState(true)
   const { theme } = useTheme()
   const [selectedPOIFocusOffsetX, selectedPOIFocusOffsetY] = selectedPOIFocusOffset
-
-  const handleSelect = useCallback((id: string) => { onSelectPOI(id) }, [onSelectPOI])
 
   // Swap map style when theme changes
   useEffect(() => {
@@ -119,14 +114,6 @@ export function MapView({
       requestAnimationFrame(onResize)
       flatten3DBuildingLayers(m)
       setMap(m)
-      const bounds = m.getBounds()
-      onViewportChange?.({
-        west: bounds.getWest(),
-        south: bounds.getSouth(),
-        east: bounds.getEast(),
-        north: bounds.getNorth(),
-        zoom: m.getZoom(),
-      })
     })
     m.on("style.load", onStyleLoad)
 
@@ -147,7 +134,7 @@ export function MapView({
   }, [])
 
   useEffect(() => {
-    const m = mapRef.current
+    const m = map
     if (!m || !onViewportChange) return
 
     const emitViewport = (): void => {
@@ -161,13 +148,12 @@ export function MapView({
       })
     }
 
+    emitViewport()
     m.on("moveend", emitViewport)
-    m.on("zoomend", emitViewport)
     return () => {
       m.off("moveend", emitViewport)
-      m.off("zoomend", emitViewport)
     }
-  }, [onViewportChange])
+  }, [map, onViewportChange])
 
   useEffect(() => {
     const m = mapRef.current
@@ -179,11 +165,9 @@ export function MapView({
 
     updateRoutePOIVisibility()
     m.on("zoom", updateRoutePOIVisibility)
-    m.on("zoomend", updateRoutePOIVisibility)
 
     return () => {
       m.off("zoom", updateRoutePOIVisibility)
-      m.off("zoomend", updateRoutePOIVisibility)
     }
   }, [map, minRoutePoiZoom])
 
@@ -199,24 +183,12 @@ export function MapView({
   const fitPaddingRef = useRef(fitPadding)
   fitPaddingRef.current = fitPadding
 
-  const prevRouteRef = useRef<RouteResponse | null>(null)
   useEffect(() => {
     if (!map || !routeData?.polyline.length) return
-    if (prevRouteRef.current === routeData) return
-    prevRouteRef.current = routeData
     const coords = routeData.polyline
     const b = new maplibregl.LngLatBounds(coords[0], coords[0])
     coords.forEach(([lng, lat]) => { b.extend([lng, lat]) })
     map.fitBounds(b, { padding: fitPaddingRef.current ?? 80, duration: 900 })
-  }, [map, routeData])
-
-  // External fit-route trigger (zoom-out button)
-  useEffect(() => {
-    if (!map || !routeData?.polyline.length || fitTrigger === undefined) return
-    const coords = routeData.polyline
-    const b = new maplibregl.LngLatBounds(coords[0], coords[0])
-    coords.forEach(([lng, lat]) => { b.extend([lng, lat]) })
-    map.fitBounds(b, { padding: fitPaddingRef.current ?? 80, duration: 700 })
   }, [fitTrigger, map, routeData])
 
   useEffect(() => {
@@ -266,9 +238,7 @@ export function MapView({
           ))}
           {routePOIsVisible && routeData?.pois.map((poi, i) => (
             <POIMarker key={poi.id} map={map} poi={poi} index={i}
-              isSelected={selectedPOI === poi.id} onSelect={handleSelect}
-              popupMode={poiPopupMode}
-              isAdded={addedPOIIds?.has(poi.id) ?? false}
+              isSelected={selectedPOI === poi.id} onSelect={onSelectPOI}
             />
           ))}
         </>

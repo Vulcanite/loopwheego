@@ -42,17 +42,10 @@ const initialRouteState: RouteState = {
   plannedStops: [],
 }
 
-function routeReducer(state: RouteState, action: RouteAction): RouteState {
+export function routeReducer(state: RouteState, action: RouteAction): RouteState {
   switch (action.type) {
     case "RESET":
-      return {
-        ...state,
-        routes: [],
-        activeRouteIdx: 0,
-        selectedPOI: null,
-        plannedStops: [],
-        activeAppMode: action.mode,
-      }
+      return { ...initialRouteState, activeAppMode: action.mode }
     case "GENERATED":
       return {
         ...state,

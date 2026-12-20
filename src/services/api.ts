@@ -5,7 +5,7 @@ import { POI } from "@/types/poi"
 
 const client = axios.create({ baseURL: "/api", headers: { "Content-Type": "application/json" } })
 
-const ROUTE_TIMEOUT_MS = 60_000
+export const ROUTE_TIMEOUT_MS = 45_000
 
 function formatAxiosError(err: unknown): string {
   if (axios.isAxiosError(err)) {
@@ -17,7 +17,7 @@ function formatAxiosError(err: unknown): string {
       if (Array.isArray(det) && det[0]?.msg) return det.map((x) => x.msg).join(", ")
     }
     if (ax.code === "ECONNABORTED" || ax.message.toLowerCase().includes("timeout"))
-      return "Route generation timed out. Please try again."
+      return "Request timed out. Please try again."
     return ax.message || "Request failed"
   }
   if (err instanceof Error) return err.message
@@ -34,18 +34,35 @@ export async function generateRouteVariants(request: RouteRequest): Promise<Mult
 }
 
 export async function getSuggestedPlaces(): Promise<SuggestedPlace[]> {
-  const { data } = await client.get<SuggestedPlace[]>("/places/suggested")
+  const { data } = await client.get<SuggestedPlace[]>("/places/suggested", { timeout: 15_000 })
   return data
 }
 
+export async function formatExportError(error: unknown): Promise<string> {
+  const data = axios.isAxiosError(error) ? error.response?.data : null
+  if (data instanceof Blob) {
+    try {
+      const body = JSON.parse(await data.text())
+      if (typeof body?.detail === "string") return body.detail
+      if (Array.isArray(body?.detail) && body.detail[0]?.msg) return body.detail[0].msg
+    } catch {
+      // Keep the HTTP error for non-JSON proxy responses.
+    }
+  }
+  return formatAxiosError(error)
+}
+
 export async function exportGPX(body: GPXRequest): Promise<Blob> {
-  const { data } = await client.post<Blob>("/routes/export/gpx", body, { responseType: "blob" })
+  const { data } = await client.post<Blob>("/routes/export/gpx", body, {
+    responseType: "blob",
+    timeout: 15_000,
+  })
   return data
 }
 
 export async function discoverPOIs(request: POIDiscoveryRequest): Promise<POI[]> {
   const { data } = await client.post<POI[]>("/routes/discover-pois", request, {
-    timeout: 60_000, 
+    timeout: ROUTE_TIMEOUT_MS,
   })
   return data
 }
