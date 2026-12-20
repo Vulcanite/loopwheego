@@ -11,10 +11,12 @@ None when the API is unreachable.
 
 import asyncio
 import logging
+import math
 import os
 
 import httpx
 
+from app.services.external_endpoints import TLS_CONTEXT
 from app.utils.geo import haversine_m
 
 ELEVATION_API_URL = os.getenv("ELEVATION_API_URL", "http://localhost:2999/v1/srtm30m")
@@ -24,6 +26,7 @@ ELEVATION_BATCH_SIZE = int(os.getenv("ELEVATION_BATCH_SIZE", "80"))
 ELEVATION_GAIN_THRESHOLD_M = float(os.getenv("ELEVATION_GAIN_THRESHOLD_M", "1.5"))
 
 logger = logging.getLogger(__name__)
+_elevation_slots = asyncio.Semaphore(5)
 
 
 def _resample_polyline(
@@ -88,18 +91,19 @@ async def _fetch_elevation_batch(
 
     locations = "|".join(f"{lat:.5f},{lng:.5f}" for lng, lat in points)
     try:
-        resp = await client.get(
-            ELEVATION_API_URL,
-            params={"locations": locations},
-        )
+        async with _elevation_slots:
+            resp = await client.get(ELEVATION_API_URL, params={"locations": locations})
         resp.raise_for_status()
         data = resp.json()
         if data.get("status") != "OK":
             logger.warning("Elevation API returned status: %s", data.get("status"))
             return None
-        return [r["elevation"] for r in data["results"]]
+        values = [float(r["elevation"]) for r in data["results"]]
+        if len(values) != len(points) or not all(map(math.isfinite, values)):
+            raise ValueError("Invalid elevation samples")
+        return values
     except Exception as exc:
-        logger.warning("Elevation API unavailable: %s", exc)
+        logger.warning("Elevation API unavailable: %s", type(exc).__name__)
         return None
 
 
@@ -111,6 +115,9 @@ async def _fetch_elevations(
     for idx in range(0, len(points), ELEVATION_BATCH_SIZE):
         batch = points[idx : idx + ELEVATION_BATCH_SIZE]
         elevations = await _fetch_elevation_batch(client, batch)
+        if elevations is None and out:
+            # Retry only the missing batch. Never present partial ascent as a route total.
+            elevations = await _fetch_elevation_batch(client, batch)
         if elevations is None:
             logger.warning(
                 "Elevation batch failed: batch_size=%d sample_points=%d",
@@ -210,9 +217,21 @@ async def enrich_routes_with_effort(
 
     Returns list of (elevation_gain_m, effort_label) in same order.
     """
-    async with httpx.AsyncClient(timeout=ELEVATION_TIMEOUT_S) as client:
-        tasks = [
-            _enrich_route_with_effort(client, r["polyline"], float(r["distance_km"]), mode)
-            for r in routes
-        ]
-        return list(await asyncio.gather(*tasks))
+    async with httpx.AsyncClient(trust_env=False, verify=TLS_CONTEXT, timeout=ELEVATION_TIMEOUT_S) as client:
+        async def enrich(route: dict) -> tuple[float | None, str]:
+            distance = 0.0
+            try:
+                distance = float(route["distance_km"])
+                if len(route["polyline"]) < 2:
+                    raise ValueError("Route needs at least two points")
+                # Include time waiting for a slot so an outage cannot queue every route.
+                async with asyncio.timeout(ELEVATION_TIMEOUT_S):
+                    return await _enrich_route_with_effort(client, route["polyline"], distance, mode)
+            except TimeoutError:
+                logger.warning("Elevation deadline exceeded")
+                return None, _classify_effort(distance, 0.0, mode)
+            except Exception:
+                logger.exception("Cannot estimate elevation for route")
+                return None, _classify_effort(distance, 0.0, mode)
+
+        return list(await asyncio.gather(*(enrich(route) for route in routes)))

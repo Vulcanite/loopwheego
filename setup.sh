@@ -21,7 +21,7 @@ if [[ -z "${CONTAINER_DATA_DIR:-}" && -f "${SCRIPT_DIR}/.env" ]]; then
 fi
 CONTAINER_DATA_DIR="${CONTAINER_DATA_DIR:-/home/ubuntu/container-data}"
 BACKEND_PORT="${BACKEND_PORT:-8000}"
-BACKEND_HOST="${BACKEND_HOST:-0.0.0.0}"
+BACKEND_HOST="${BACKEND_HOST:-127.0.0.1}"
 
 RELOAD=true
 START_DOCKER=true
@@ -40,7 +40,7 @@ Options:
 
 Environment:
   CONTAINER_DATA_DIR  Docker data root (default: /home/ubuntu/container-data)
-  BACKEND_HOST        FastAPI bind host (default: 0.0.0.0)
+  BACKEND_HOST        FastAPI bind host (default: 127.0.0.1)
   BACKEND_PORT        FastAPI port (default: 8000)
   COMPOSE_PROFILES    Comma-separated extra profiles, e.g. elevation,overpass
 EOF
@@ -118,10 +118,12 @@ section ".env"
 
 if [[ ! -f "${SCRIPT_DIR}/.env" ]]; then
     warn ".env not found — creating with defaults"
+    (umask 077
+    secret="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
     cat > "${SCRIPT_DIR}/.env" <<EOF
 CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
 APP_ENV=development
-API_PROXY_SECRET=
+API_PROXY_SECRET=${secret}
 CONTAINER_DATA_DIR=${CONTAINER_DATA_DIR}
 OSRM_FOOT_URL=http://localhost:5000
 OSRM_BIKE_URL=http://localhost:5001
@@ -132,8 +134,10 @@ ROUTE_TIMEOUT_S=45
 ENABLE_POIS=true
 OVERPASS_URL=http://localhost:12345/api/interpreter
 EOF
+    )
     ok "Created .env — edit it to configure CORS, auth, routing, and POI discovery."
 else
+    chmod 600 "${SCRIPT_DIR}/.env"
     ok ".env exists"
 fi
 

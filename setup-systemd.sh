@@ -35,17 +35,19 @@ detect_service_user() {
 
 ensure_env() {
     if [[ -f "${ENV_FILE}" ]]; then
+        chmod 600 "${ENV_FILE}"
         ok ".env exists"
         return
     fi
 
     warn ".env not found; creating from .env.example/defaults"
+    (umask 077
     if [[ -f "${SCRIPT_DIR}/.env.example" ]]; then
         cp "${SCRIPT_DIR}/.env.example" "${ENV_FILE}"
     else
         cat > "${ENV_FILE}" <<'EOF'
 APP_ENV=production
-API_PROXY_SECRET=replace_with_a_long_random_secret
+API_PROXY_SECRET=
 CORS_ORIGINS=https://loopwheego.app,http://localhost:3000
 CONTAINER_DATA_DIR=/home/ubuntu/container-data
 
@@ -59,18 +61,16 @@ ROUTE_TIMEOUT_S=45
 OVERPASS_URL=http://localhost:12345/api/interpreter
 EOF
     fi
+    )
     warn "Edit ${ENV_FILE} before exposing production traffic, especially API_PROXY_SECRET and CORS_ORIGINS."
 }
 
 validate_env() {
-    local app_env proxy_secret
-    app_env="$(grep -E '^APP_ENV=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+    local proxy_secret
     proxy_secret="$(grep -E '^API_PROXY_SECRET=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
 
-    if [[ "${app_env}" == "production" ]]; then
-        if [[ -z "${proxy_secret}" || "${proxy_secret}" == "replace_with_a_long_random_secret" ]]; then
-            fail "Set a real API_PROXY_SECRET in ${ENV_FILE}. Generate one with: openssl rand -base64 48"
-        fi
+    if [[ -z "${proxy_secret}" || "${proxy_secret}" == "replace_with_a_long_random_secret" ]]; then
+        fail "Set a real API_PROXY_SECRET in ${ENV_FILE}. Generate one with: openssl rand -base64 48"
     fi
 }
 

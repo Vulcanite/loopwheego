@@ -1,11 +1,16 @@
+import asyncio
 import logging
 import os
-import uuid
+import time
+from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from fastapi import HTTPException
 
 from app.models.poi import POI
+from app.services.external_endpoints import TLS_CONTEXT
 from app.utils.geo import haversine_km, haversine_m, point_to_segment_km
 
 logger = logging.getLogger(__name__)
@@ -86,47 +91,100 @@ def _osm_prominence(tags: dict[str, str]) -> float:
     return min(score, 10.0)
 
 
-def _distance_to_polyline_km(
-    lat: float, lng: float,
-    polyline: list[list[float]] | list[tuple[float, float]],
-) -> float:
-    if len(polyline) < 2:
-        return float("inf")
-    return min(
-        point_to_segment_km(
-            lat, lng,
-            float(polyline[i][1]), float(polyline[i][0]),
-            float(polyline[i + 1][1]), float(polyline[i + 1][0]),
-        )
-        for i in range(len(polyline) - 1)
-    )
+def _segment_index(polyline: list, corridor_km: float) -> dict:
+    # 0.005 degree cells (~550 m). 110 km/degree is a conservative lower bound
+    # on both axes in Singapore. Expand each segment before indexing, so POIs
+    # near a cell edge or in the middle of a long segment are never dropped.
+    padding = corridor_km / 110
+    grid = defaultdict(list)
+    for (x1, y1), (x2, y2) in zip(polyline, polyline[1:]):
+        segment = y1, x1, y2, x2
+        for x in range(int((min(x1, x2) - padding) * 200), int((max(x1, x2) + padding) * 200) + 1):
+            for y in range(int((min(y1, y2) - padding) * 200), int((max(y1, y2) + padding) * 200) + 1):
+                grid[x, y].append(segment)
+    return grid
+
+
+# Overpass rejects a query repeated within seconds, so identical lookups share one
+# request and its answer. The map data behind it only changes on a refresh.
+_QUERY_TTL_S = 600
+_QUERY_CACHE_SIZE = 64
+
+
+@dataclass
+class _Lookup:
+    expires: float
+    task: asyncio.Task[list[dict]]
+    waiters: int = 0
+
+
+_queries: dict[str, _Lookup] = {}
+
+
+async def _query_elements(query: str) -> list[dict]:
+    lookup = _queries.get(query)
+    if lookup is None or lookup.expires <= time.monotonic():
+        lookup = _Lookup(time.monotonic() + _QUERY_TTL_S, asyncio.create_task(_fetch_elements(query)))
+        _queries.pop(query, None)
+        _queries[query] = lookup
+        if len(_queries) > _QUERY_CACHE_SIZE:
+            del _queries[next(iter(_queries))]
+
+    lookup.waiters += 1
+    task = lookup.task
+    try:
+        # One caller timing out must not cancel the lookup for the others.
+        return await asyncio.shield(task)
+    finally:
+        lookup.waiters -= 1
+        abandoned = not lookup.waiters and not task.done()
+        failed = task.done() and (task.cancelled() or task.exception() is not None)
+        # An expired or evicted lookup may already have a replacement.
+        if (abandoned or failed) and _queries.get(query) is lookup:
+            del _queries[query]
+        if abandoned:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def _fetch_elements(query: str) -> list[dict]:
+    async with httpx.AsyncClient(trust_env=False, verify=TLS_CONTEXT, timeout=30.0) as client:
+        try:
+            response = await client.post(
+                OVERPASS_URL, content=query, headers={"Content-Type": "text/plain; charset=utf-8"}
+            )
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict) or data.get("remark") or not isinstance(data.get("elements"), list):
+                raise ValueError("Overpass returned incomplete results")
+            return data["elements"]
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Overpass lookup failed: %s", type(exc).__name__)
+            raise HTTPException(502, "Place discovery unavailable. Please try again later.") from exc
 
 
 def _select_spatially_distributed(
     candidates: list[dict[str, Any]], max_n: int, min_spacing_km: float = 0.25
 ) -> list[dict[str, Any]]:
-    if len(candidates) <= max_n:
-        return candidates
-    selected: list[dict[str, Any]] = [candidates[0]]
-    remaining = list(candidates[1:])
-    while len(selected) < max_n and remaining:
-        best_idx: int | None = None
-        best_score = -1.0
-        for i, c in enumerate(remaining):
-            min_d = min(haversine_km(c["lat"], c["lng"], s["lat"], s["lng"]) for s in selected)
-            if min_d < min_spacing_km:
-                continue
-            score = c.get("_score", 0.0)
-            if score > best_score:
-                best_score = score
-                best_idx = i
-        if best_idx is None:
-            remaining.sort(key=lambda x: -x.get("_score", 0.0))
-            selected.append(remaining[0])
-            remaining = remaining[1:]
+    # Candidates are ordered by proximity tier and prominence. Reserve a
+    # representative of each requested category within 100 m before filling
+    # the remaining slots with suggestions spread along the route.
+    reached = {}
+    for place in candidates:
+        if place["_dist_km"] <= 0.1:
+            reached.setdefault(place["category"], place)
+    selected = list(reached.values())[:max_n]
+    deferred = []
+    for place in candidates:
+        if len(selected) >= max_n:
+            break
+        if reached.get(place["category"]) is place:
+            continue
+        if any(haversine_km(place["lat"], place["lng"], s["lat"], s["lng"]) < min_spacing_km for s in selected):
+            deferred.append(place)
         else:
-            selected.append(remaining[best_idx])
-            remaining.pop(best_idx)
+            selected.append(place)
+    selected.extend(deferred[:max_n - len(selected)])
     return selected
 
 
@@ -195,22 +253,11 @@ async def fetch_pois_for_explorer_routes(
     requested_set = set(categories)
     raw_pool: list[dict[str, Any]] = []
 
-    async with httpx.AsyncClient(timeout=35.0) as client:
-        try:
-            resp = await client.post(
-                OVERPASS_URL,
-                content=query,
-                headers={"Content-Type": "text/plain; charset=utf-8"},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        except Exception as ex:
-            logger.warning("Overpass explorer fetch error: %r", ex)
-            return [[] for _ in routes]
-
-    seen_ids: set[int] = set()
-    for el in payload.get("elements", []):
-        eid = el.get("id")
+    seen_ids: set[str] = set()
+    for el in await _query_elements(query):
+        if not isinstance(el, dict) or el.get("id") is None:
+            continue
+        eid = f"osm:{el.get('type', 'node')}:{el['id']}"
         if eid in seen_ids:
             continue
         tags = el.get("tags") or {}
@@ -226,8 +273,7 @@ async def fetch_pois_for_explorer_routes(
             continue
         seen_ids.add(eid)
         raw_pool.append({
-            "osm_id": str(eid),
-            "id": str(uuid.uuid4()),
+            "id": eid,
             "name": str(name),
             "lat": float(lat),
             "lng": float(lng),
@@ -246,14 +292,21 @@ async def fetch_pois_for_explorer_routes(
             continue
 
         scored: list[dict[str, Any]] = []
-        for poi in raw_pool:
-            dist_km = _distance_to_polyline_km(poi["lat"], poi["lng"], polyline)
+        grid = _segment_index(polyline, corridor_km)
+        for idx, poi in enumerate(raw_pool):
+            if idx % 64 == 0:
+                await asyncio.sleep(0)  # Allow cancellation and other requests between batches.
+            lat, lng = poi["lat"], poi["lng"]
+            segments = grid.get((int(lng * 200), int(lat * 200)))
+            if not segments:
+                continue
+            dist_km = min(point_to_segment_km(lat, lng, *segment) for segment in segments)
             if dist_km > corridor_km:
                 continue
             score = poi["_prominence"] * 1.8 - dist_km * 5.0
             scored.append({**poi, "_score": score, "_dist_km": dist_km})
 
-        scored.sort(key=lambda x: (-x["_score"], x["_dist_km"]))
+        scored.sort(key=lambda x: (x["_dist_km"] > 0.1, -x["_score"], x["_dist_km"]))
         selected = _select_spatially_distributed(scored, max_per_route, min_spacing_km=0.25)
 
         pois: list[POI] = []
@@ -300,24 +353,11 @@ async def fetch_suggested_places() -> list[dict[str, Any]]:
 
     query = "[out:json][timeout:60][maxsize:134217728];\n(\n" + "\n".join(parts) + "\n);\nout center qt;"
 
-    async with httpx.AsyncClient(timeout=65.0) as client:
-        try:
-            resp = await client.post(
-                OVERPASS_URL,
-                content=query,
-                headers={"Content-Type": "text/plain; charset=utf-8"},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        except Exception as ex:
-            logger.warning("Overpass suggested places error: %r", ex)
-            return []
-
     requested_set = set(ALL_EXPLORER_CATEGORIES)
     seen_ids: set[int] = set()
     out: list[dict[str, Any]] = []
 
-    for el in payload.get("elements", []):
+    for el in await _query_elements(query):
         eid = el.get("id")
         if eid in seen_ids:
             continue
@@ -385,33 +425,20 @@ async def fetch_pois_along_route(
 
     seen: dict[int, dict[str, Any]] = {}
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        try:
-            response = await client.post(
-                OVERPASS_URL,
-                content=query,
-                headers={"Content-Type": "text/plain; charset=utf-8"},
-            )
-            response.raise_for_status()
-            payload = response.json()
-
-            for el in payload.get("elements", []):
-                nid = el.get("id")
-                tags = el.get("tags") or {}
-                name = tags.get("name")
-                if not name or nid in seen:
-                    continue
-                seen[nid] = {
-                    "osm_id": str(nid),
-                    "name": str(name),
-                    "lat": float(el["lat"]),
-                    "lng": float(el["lon"]),
-                    "category": _derive_category(tags),
-                    "tags": {k: str(v) for k, v in tags.items()},
-                }
-        except Exception as ex:
-            logger.warning("Overpass fetch error: %r", ex)
-            return []
+    for el in await _query_elements(query):
+        nid = el.get("id")
+        tags = el.get("tags") or {}
+        name = tags.get("name")
+        if not name or nid in seen:
+            continue
+        seen[nid] = {
+            "osm_id": str(nid),
+            "name": str(name),
+            "lat": float(el["lat"]),
+            "lng": float(el["lon"]),
+            "category": _derive_category(tags),
+            "tags": {k: str(v) for k, v in tags.items()},
+        }
 
     candidates = list(seen.values())
     if len(candidates) <= max_pois:
