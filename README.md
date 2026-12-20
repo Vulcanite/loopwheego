@@ -1,5 +1,11 @@
 # LoopWheeGo
 
+> **Source available for reference.** You can use the hosted app and build
+> your own implementation of its ideas. Reusing new LoopWheeGo code requires
+> written permission. Earlier MIT grants remain in effect. See the
+> [LoopWheeGo Source-Available License](LICENSE) and the notices for
+> [frontend](frontend/LICENSE) and [backend](backend/LICENSE).
+
 > **Read-only mirror.** This repository is synced automatically from LoopWheeGo's private
 > source repositories (one for the backend, one for the frontend) on every push to their
 > main branch. Development, issues and deployments happen there, so pull requests opened
