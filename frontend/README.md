@@ -1,5 +1,10 @@
 # LoopWheeGo — Frontend
 
+> **Source available for reference.** You can use the hosted app and build
+> your own implementation of its ideas. Reusing new LoopWheeGo code requires
+> written permission. See the [central license](https://github.com/Vulcanite/loopwheego/blob/main/LICENSE)
+> and [component notice](LICENSE). [Earlier MIT grants](MIT-NOTICE.txt) remain in effect.
+
 Next.js + TypeScript frontend for LoopWheeGo, a walking and cycling route planner for Singapore. It renders closed-loop and A-to-B routes on a MapLibre/MapTiler map, proxies API requests to FastAPI, and supports POI discovery, variant picking, and GPX export. The map bounds, hawker-centre categories, and "Singapore only" GPS gate are intentional — this app is not a worldwide router.
 
 ## Tech Stack
