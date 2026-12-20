@@ -4,6 +4,7 @@ import "maplibre-gl/dist/maplibre-gl.css"
 
 import "@/index.css"
 import { Providers } from "@/app/providers"
+import { AppShell } from "@/components/shared/AppShell"
 
 export const metadata: Metadata = {
   title: "LoopWheeGo",
@@ -14,7 +15,9 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
   return (
     <html lang="en" suppressHydrationWarning>
       <body>
-        <Providers>{children}</Providers>
+        <Providers>
+          <AppShell>{children}</AppShell>
+        </Providers>
       </body>
     </html>
   )

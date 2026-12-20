@@ -1,6 +1,6 @@
 # LoopWheeGo — Frontend
 
-Next.js + TypeScript frontend for LoopWheeGo, a walking and cycling route generation and discovery platform. Renders routes on a MapLibre/MapTiler map, proxies API requests to FastAPI, supports POI discovery, variant picking, and GPX export.
+Next.js + TypeScript frontend for LoopWheeGo, a walking and cycling route planner for Singapore. It renders closed-loop and A-to-B routes on a MapLibre/MapTiler map, proxies API requests to FastAPI, and supports POI discovery, variant picking, and GPX export. The map bounds, hawker-centre categories, and "Singapore only" GPS gate are intentional — this app is not a worldwide router.
 
 ## Tech Stack
 
@@ -36,6 +36,14 @@ npm run dev
 ```
 
 Runs on `http://localhost:3000` by default.
+
+## Checks
+
+```bash
+npx tsc --noEmit
+npm run lint
+npm run build
+```
 
 ## Build
 

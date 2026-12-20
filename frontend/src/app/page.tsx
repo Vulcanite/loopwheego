@@ -1,5 +1,5 @@
-import App from "@/App"
+import { Home } from "@/views/Home"
 
 export default function Page(): JSX.Element {
-  return <App />
+  return <Home />
 }

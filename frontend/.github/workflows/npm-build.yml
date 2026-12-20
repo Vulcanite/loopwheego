@@ -1,13 +1,14 @@
-name: Frontend Build Check
+name: Frontend Checks
 
 on:
   push:
     branches:
       - master
+  pull_request:
   workflow_dispatch:
 
 jobs:
-  build:
+  check:
     runs-on: ubuntu-latest
 
     steps:
@@ -24,5 +25,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build frontend
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
         run: npm run build
