@@ -1,0 +1,28 @@
+LoopWheeGo Source-Available License, version 1.0
+Copyright (c) 2026 Vulcanite. All rights reserved.
+
+You may use the hosted LoopWheeGo app, share links to it, read the
+published source for reference, and independently implement the ideas
+in your own words and code.
+
+For original LoopWheeGo material covered by this license, you need prior
+written permission from the copyright holder to copy, modify, distribute,
+sublicense, sell, self-host, or otherwise reuse the code or assets, in
+whole or in part, for commercial or noncommercial purposes.
+No permission is granted to use LoopWheeGo branding for your own product.
+
+Scope and earlier releases
+
+This license covers original LoopWheeGo material owned by Vulcanite
+first published under these terms. For each component, it applies from
+the first revision where that component's LICENSE refers to these terms.
+See frontend/LICENSE and backend/LICENSE for the component notices.
+
+Earlier MIT grants remain in effect for the material released under them.
+They do not extend to later additions published only under these terms.
+Third-party software, data, and assets remain under their respective terms.
+Nothing here limits rights under applicable law or GitHub's Terms of Service,
+including viewing and forking a public repository on GitHub.
+
+The material is provided as is, without warranty of any kind, to the
+extent permitted by law.
