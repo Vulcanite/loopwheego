@@ -54,30 +54,21 @@ class TestOverlapRatio:
         polyline = [_pt(103.8, 1.3), _pt(103.81, 1.3), _pt(103.8, 1.3)]
         assert _overlap_ratio(polyline) == pytest.approx(0.5)
 
-    def test_retraced_loop_is_fully_overlapped(self) -> None:
+    def test_retracing_is_weighted_by_distance_and_independent_of_sampling(self) -> None:
         a, b, c = _pt(0.0, 0.0), _pt(1.0, 0.0), _pt(1.0, 1.0)
-        polyline = [a, b, c, a, b, c]
-        # 5 segments, first pass introduces 3 unique keys, second pass retraces
-        # two of them (c→a is new). Repeated = sum(max(0, count-1)).
-        ratio = _overlap_ratio(polyline)
-        assert 0.0 < ratio <= 1.0
-        assert ratio == pytest.approx(2.0 / 5.0)
+        side = haversine_km(0, 0, 0, 1)
+        diagonal = haversine_km(0, 0, 1, 1)
+        expected = 2 * side / (4 * side + diagonal)
+        assert _overlap_ratio([a, b, c, a, b, c]) == pytest.approx(expected)
+        mid = _pt(0.5, 0.0)
+        assert _overlap_ratio([a, mid, b, c, a, mid, b, c]) == pytest.approx(expected)
 
     def test_rounding_collapses_near_duplicate_vertices(self) -> None:
-        # Keys round to 5 decimal places: 4e-6° of jitter is the same vertex,
-        # so A→A'→A hashes as a single retraced edge.
-        polyline = [
-            _pt(103.80000, 1.30000),
-            _pt(103.800004, 1.30000),
-            _pt(103.80000, 1.30000),
-        ]
-        identical = [
-            _pt(103.80000, 1.30000),
-            _pt(103.80000, 1.30000),
-            _pt(103.80000, 1.30000),
-        ]
-        assert _overlap_ratio(polyline) == pytest.approx(_overlap_ratio(identical))
-        assert _overlap_ratio(polyline) == pytest.approx(0.5)
+        a, b, near_a = _pt(103.8, 1.3), _pt(103.81, 1.3), _pt(103.800004, 1.3)
+        assert _overlap_ratio([a, b, near_a]) == pytest.approx(0.5, abs=0.001)
+
+    def test_zero_length_geometry_is_fully_penalized(self) -> None:
+        assert _overlap_ratio([_pt(103.8, 1.3)] * 3) == 1.0
 
 
 # ─────────────────────────────────────────────────────────────
@@ -170,66 +161,21 @@ class TestMaxSegment:
 # ─────────────────────────────────────────────────────────────
 
 
-def _straight_polyline(n: int = 4) -> list[list[float]]:
-    return [_pt(103.80 + i * 0.002, 1.30) for i in range(n)]
+LOOP = [_pt(103.80, 1.30), _pt(103.81, 1.30), _pt(103.81, 1.31), _pt(103.80, 1.30)]
+OUT_AND_BACK = [_pt(103.80, 1.30), _pt(103.81, 1.30), _pt(103.80, 1.30)]
 
 
 class TestScoreLoop:
-    def _score(self, **overrides: object) -> float:
-        kwargs: dict = {
-            "polyline": _straight_polyline(),
-            "loop_distance_km": 5.0,
-            "target_distance_km": 5.0,
-            "a_bearing_deg": 0.0,
-            "b_bearing_deg": 180.0,
-            "a_kind": "directional",
-            "b_kind": "directional",
-        }
-        kwargs.update(overrides)
-        return _score_loop(**kwargs)
+    def test_clean_loop_within_five_percent_beats_exact_out_and_back(self) -> None:
+        clean = _score_loop(polyline=LOOP, actual=4.75, target=5)
+        assert clean < _score_loop(polyline=OUT_AND_BACK, actual=5, target=5)
 
-    def test_closer_distance_scores_better(self) -> None:
-        on_target = self._score(loop_distance_km=5.0)
-        off_target = self._score(loop_distance_km=7.0)
-        assert on_target < off_target
-        assert off_target - on_target == pytest.approx(2.0 * 26.0)
+    def test_closer_wins_when_equally_clean(self) -> None:
+        scores = [_score_loop(polyline=LOOP, actual=value, target=90) for value in (90, 88, 84, 75)]
+        assert scores == sorted(scores)
 
-    def test_overlap_increases_score(self) -> None:
-        unique = _straight_polyline()
-        out_and_back = [_pt(103.80, 1.30), _pt(103.81, 1.30), _pt(103.80, 1.30)]
-        assert _score_loop(
-            polyline=out_and_back,
-            loop_distance_km=5.0,
-            target_distance_km=5.0,
-            a_bearing_deg=0.0,
-            b_bearing_deg=180.0,
-            a_kind="directional",
-            b_kind="directional",
-        ) > _score_loop(
-            polyline=unique,
-            loop_distance_km=5.0,
-            target_distance_km=5.0,
-            a_bearing_deg=0.0,
-            b_bearing_deg=180.0,
-            a_kind="directional",
-            b_kind="directional",
-        )
-
-    def test_wider_anchor_spread_scores_better(self) -> None:
-        opposite = self._score(a_bearing_deg=0.0, b_bearing_deg=180.0)
-        narrow = self._score(a_bearing_deg=0.0, b_bearing_deg=40.0)
-        assert opposite < narrow
-
-    def test_seed_place_bonus(self) -> None:
-        directional = self._score(a_kind="directional", b_kind="directional")
-        one_seed = self._score(a_kind="seed_place", b_kind="directional")
-        two_seed = self._score(a_kind="seed_place", b_kind="seed_place")
-        assert one_seed == pytest.approx(directional - 3.0)
-        assert two_seed == pytest.approx(directional - 6.0)
-
-    def test_lower_score_is_better(self) -> None:
-        # Distance error dominates: 1 km off costs 26 points, a full overlap
-        # costs 100, so a clean on-target loop must beat a clean 4 km miss.
-        good = self._score(loop_distance_km=5.0, target_distance_km=5.0)
-        bad = self._score(loop_distance_km=9.0, target_distance_km=5.0)
-        assert good < bad
+    def test_large_miss_is_not_rescued_by_a_clean_loop(self) -> None:
+        # One segment in five is retraced.
+        slight = [*LOOP, _pt(103.79, 1.30), _pt(103.80, 1.30)]
+        assert 0 < _overlap_ratio(slight) < 0.2
+        assert _score_loop(polyline=slight, actual=5, target=5) < _score_loop(polyline=LOOP, actual=6, target=5)

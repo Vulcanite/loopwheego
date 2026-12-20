@@ -2,68 +2,61 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from app.utils.geo import point_to_segment_km
 
-_DURATION_BY_CATEGORY: dict[str, int] = {
-    "parks": 20,
-    "waterfront": 15,
-    "monuments": 15,
-    "heritage": 20,
-    "museums": 25,
-    "viewpoints": 10,
-    "hawker_centres": 30,
-    "cafes": 20,
-    "arts": 20,
-    "nature": 20,
-}
-
-_CATEGORY_WEIGHTS: dict[str, float] = {
-    "monuments": 2.4,
-    "heritage": 2.3,
-    "waterfront": 2.2,
-    "hawker_centres": 2.1,
-    "museums": 1.9,
-    "viewpoints": 1.8,
-    "nature": 1.7,
-    "parks": 1.2,
-    "cafes": 0.8,
-    "arts": 0.7,
-}
+logger = logging.getLogger(__name__)
 
 
 def _data_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "data"
 
 
-@functools.lru_cache(maxsize=None)
 def load_cached_places() -> list[dict[str, Any]]:
-    cached_path = _data_dir() / "singapore_places_cached.json"
-    fallback_path = _data_dir() / "singapore_places.json"
-    source_path = cached_path if cached_path.exists() else fallback_path
+    for name in ("singapore_places_cached.json", "singapore_places.json"):
+        path = _data_dir() / name
+        try:
+            stat = path.stat()
+            places = _read_places(path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if places:
+                return [place.copy() for place in places]
+        except OSError:
+            logger.warning("Cannot open places file %s", name)
+    return []
 
-    with open(source_path, encoding="utf-8") as f:
-        data = json.load(f)
+
+@functools.lru_cache(maxsize=2)
+def _read_places(path: Path, inode: int, mtime_ns: int, size: int) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            raise ValueError("Expected an array")
+    except ValueError:
+        logger.warning("Invalid places file %s", path.name)
+        return []
 
     out: list[dict[str, Any]] = []
     for item in data:
         if not isinstance(item, dict):
             continue
         try:
+            lat, lng = float(item["lat"]), float(item["lng"])
+            if not (1.13 <= lat <= 1.48 and 103.60 <= lng <= 104.05 and item["id"] and item["name"]):
+                continue
             out.append(
                 {
                     "id": str(item["id"]),
                     "name": str(item["name"]),
-                    "lat": float(item["lat"]),
-                    "lng": float(item["lng"]),
+                    "lat": lat,
+                    "lng": lng,
                     "category": str(item.get("category", "parks")),
                     "description": str(item.get("description", "")).strip(),
-                    "_prominence": int(item.get("_prominence", 6)),
                 }
             )
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
     return out
 

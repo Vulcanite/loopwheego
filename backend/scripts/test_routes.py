@@ -5,7 +5,7 @@ LoopWheeGo route-generation deploy smoke script.
 Run from the backend directory after local OSRM/Nominatim/Overpass/OpenTopoData
 containers are up:
 
-    python scripts/test_routes.py
+    python -m scripts.test_routes
 
 The FastAPI app is loaded in-process; no separate uvicorn server is required.
 Local container checks still use network clients.
@@ -310,8 +310,8 @@ async def test_generate(client):
 async def test_proxy_auth(client):
     section("2. FastAPI Proxy Auth")
     if not API_PROXY_SECRET:
-        warn("API_PROXY_SECRET is not set; protected endpoint auth is disabled outside production.")
-        return True
+        fail("Set API_PROXY_SECRET before running smoke tests.")
+        return False
 
     unauthenticated = await client.get("/places/suggested", timeout=5)
     if unauthenticated.status_code != 401:

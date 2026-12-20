@@ -1,22 +1,4 @@
-"""
-Closed-loop route generation service.
-
-Strategy:
-- Generate closed loops, not circular routes
-- Build candidate anchors from:
-    1) nearby seed places from singapore_places.json
-    2) directional synthetic anchors around the start
-- Build loop candidates as:
-    start -> A -> B -> start
-- Route each leg independently with OSRM /route
-- Score by:
-    - closeness to target distance
-    - overlap penalty
-    - angular spread of anchors
-- Hard reject candidates that are too far from target
-
-Primary engine: OSRM /trip and /route
-"""
+"""Generate loops through seed and directional anchors with OSRM, or route directly via stops."""
 
 from __future__ import annotations
 
@@ -24,13 +6,16 @@ import asyncio
 import logging
 import math
 import os
+from itertools import chain, zip_longest
 from typing import Any
 
 import httpx
 
 from app.services import cached_places
 from app.services.external_endpoints import (
+    TLS_CONTEXT,
     get_osrm_candidates,
+    is_base_url_temporarily_unhealthy,
     mark_base_url_unhealthy,
     should_fallback_on_error,
 )
@@ -53,6 +38,7 @@ class OSRMServiceUnavailable(RuntimeError):
 # ─────────────────────────────────────────────────────────────
 # Geometry helpers
 # ─────────────────────────────────────────────────────────────
+
 
 def _bearing_deg(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     p1 = math.radians(lat1)
@@ -100,9 +86,7 @@ def _max_segment_threshold_km(mode: str, target_distance_km: float) -> float:
     return max(0.9, min(2.2, target_distance_km * 0.04))
 
 
-def _segment_key(
-    a: list[float], b: list[float], places: int = 5
-) -> tuple[tuple[float, float], tuple[float, float]]:
+def _segment_key(a: list[float], b: list[float], places: int = 5) -> tuple[tuple[float, float], tuple[float, float]]:
     p1 = (round(float(a[0]), places), round(float(a[1]), places))
     p2 = (round(float(b[0]), places), round(float(b[1]), places))
     return tuple(sorted((p1, p2)))
@@ -112,24 +96,24 @@ def _overlap_ratio(polyline: list[list[float]]) -> float:
     if len(polyline) < 3:
         return 1.0
 
-    total_segments = 0
-    seen: dict[tuple[tuple[float, float], tuple[float, float]], int] = {}
-
-    for i in range(len(polyline) - 1):
-        key = _segment_key(polyline[i], polyline[i + 1])
-        seen[key] = seen.get(key, 0) + 1
-        total_segments += 1
-
-    if total_segments == 0:
-        return 1.0
-
-    repeated = sum(max(0, count - 1) for count in seen.values())
-    return repeated / total_segments
+    # Vertex spacing varies dramatically between straight roads and bends.
+    # Charge each traversal after the first by its length in either direction.
+    seen = set()
+    total = repeated = 0.0
+    for a, b in zip(polyline, polyline[1:]):
+        length = _haversine_km(a[1], a[0], b[1], b[0])
+        total += length
+        key = _segment_key(a, b)
+        if key in seen:
+            repeated += length
+        seen.add(key)
+    return repeated / total if total else 1.0
 
 
 # ─────────────────────────────────────────────────────────────
 # Seed places / anchors
 # ─────────────────────────────────────────────────────────────
+
 
 def _load_seed_places() -> list[dict[str, Any]]:
     return cached_places.load_cached_places()
@@ -323,328 +307,248 @@ def _candidate_anchor_pairs(
                 seed_bonus -= 8.0
 
             distance_hint = abs(approx - (0.72 * target_distance_km)) * 10.0
-            score_hint = distance_hint - sep + seed_bonus
+            score_hint = distance_hint + abs(sep - 120) / 4 + seed_bonus
             pairs.append((a, b, score_hint))
 
     pairs.sort(key=lambda x: x[2])
     return [(a, b) for a, b, _ in pairs[:_MAX_PAIR_CANDIDATES]]
 
+
 # ─────────────────────────────────────────────────────────────
 # Scoring
 # ─────────────────────────────────────────────────────────────
 
-def _score_loop(
-    *,
-    polyline: list[list[float]],
-    loop_distance_km: float,
-    target_distance_km: float,
-    a_bearing_deg: float,
-    b_bearing_deg: float,
-    a_kind: str,
-    b_kind: str,
-) -> float:
-    distance_penalty = abs(loop_distance_km - target_distance_km) * 26.0
-    overlap_penalty = _overlap_ratio(polyline) * 100.0
 
-    angular_sep = _angular_sep_deg(a_bearing_deg, b_bearing_deg)
-    spread_bonus = -min(angular_sep, 180.0) / 22.0
+def _score_loop(*, polyline: list[list[float]], actual: float, target: float) -> float:
+    """Lower is better. Actual and target are both km or both minutes.
 
-    seed_bonus = 0.0
-    if a_kind == "seed_place":
-        seed_bonus -= 3.0
-    if b_kind == "seed_place":
-        seed_bonus -= 3.0
-
-    return distance_penalty + overlap_penalty + spread_bonus + seed_bonus
+    Anything within 5% of the target is close enough that doubling back matters
+    more. Beyond that, each extra 1% off costs as much as 2.5% doubling back.
+    """
+    error = abs(actual / target - 1)
+    return 100 * _overlap_ratio(polyline) + 50 * error + 200 * max(0.0, error - 0.05)
 
 
 # ─────────────────────────────────────────────────────────────
 # Candidate construction
 # ─────────────────────────────────────────────────────────────
 
-_osrm_semaphore = asyncio.Semaphore(5)
+_OSRM_CALL_BUDGET = 60
+_osrm_semaphore = asyncio.Semaphore(10)
+Point = tuple[float, float]
+Pair = tuple[dict[str, Any], dict[str, Any]]
+
+
+def _osrm_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=ROUTE_TIMEOUT_S, trust_env=False, verify=TLS_CONTEXT)
 
 
 async def _request_osrm_json(
-    client: httpx.AsyncClient,
-    path_builder,
-    mode: str,
+    client: httpx.AsyncClient, endpoints: list[tuple[str, str]], path: str
 ) -> dict[str, Any] | None:
-    candidates = get_osrm_candidates(mode)
-    if not candidates:
-        raise OSRMServiceUnavailable(f"No OSRM endpoints configured for mode={mode}.")
-
-    last_service_error: Exception | None = None
-    saw_osrm_response = False
-    for base_url, profile in candidates:
-        url = path_builder(base_url, profile)
+    for base_url, profile in endpoints:
+        if is_base_url_temporarily_unhealthy(base_url):
+            continue
         try:
-            response = await client.get(url)
-            response.raise_for_status()
+            async with _osrm_semaphore:
+                response = await client.get(base_url + path.format(profile=profile))
+            if response.status_code >= 500:
+                response.raise_for_status()
             data = response.json()
-            if isinstance(data, dict) and data.get("code") == "Ok":
-                data["_resolved_profile"] = profile
-                data["_resolved_base_url"] = base_url
-                return data
-            if isinstance(data, dict):
-                saw_osrm_response = True
-                logger.warning(
-                    "osrm_request_non_ok: "
-                    "mode=%s profile=%s "
-                    "base_url=%s code=%s "
-                    "message=%s",
-                    mode, profile, base_url, data.get("code"), data.get("message"),
-                )
-        except Exception as exc:
-            if should_fallback_on_error(exc):
-                mark_base_url_unhealthy(base_url)
-                last_service_error = exc
-                continue
-            logger.warning(
-                "osrm_request_failed: mode=%s profile=%s base_url=%s error=%r",
-                mode, profile, base_url, exc,
-            )
+            # OSRM may return a normal "no route" answer with HTTP 400.
+            code = data.get("code") if isinstance(data, dict) else None
+            if response.status_code in (200, 400) and code in ("NoRoute", "NoTrips", "NoSegment"):
+                return None
+            response.raise_for_status()
+            if code != "Ok":
+                raise ValueError("Unexpected routing response")
+            data["_resolved_profile"] = profile
+            return data
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("OSRM request failed for %s (%s)", profile, type(exc).__name__)
+            if not should_fallback_on_error(exc):
+                break
+            mark_base_url_unhealthy(base_url)
+    raise OSRMServiceUnavailable("No routing service could answer the request.")
+
+
+def _read_route(route: dict, source: str) -> dict:
+    distance = float(route["distance"]) / 1000
+    duration = float(route["duration"]) / 60
+    points = [[float(lng), float(lat)] for lng, lat in route["geometry"]["coordinates"]]
+    if (
+        not 0 <= distance < math.inf
+        or not 0 <= duration < math.inf
+        or len(points) < 2
+        or any(not (-180 <= lng <= 180 and -90 <= lat <= 90) for lng, lat in points)
+    ):
+        raise ValueError("Invalid routing data")
+    return {"polyline": points, "distance_km": distance, "duration_minutes": round(duration), "source": source}
+
+
+def _visits_stops(polyline: list, waypoints: list[Point]) -> bool:
+    return all(
+        cached_places.distance_to_polyline_km({"lng": lng, "lat": lat}, polyline) <= 0.12 for lng, lat in waypoints
+    )
+
+
+def _short_loop_pairs(lat: float, lng: float, target: float, timed: bool) -> list[list[Pair]]:
+    # Nearby anchors often snap to opposite sides of a park or waterway.
+    # Try narrower triangles in all directions, including between compass points.
+    rings = []
+    if target > 3.5 or timed:
+        rings.append((0.11, 45, 0))
+    rings.append((0.26, 45, 0))
+    if target <= 3.5 or timed:
+        rings.extend([(0.17, 90, 22.5), (0.17, 90, 0)])
+    rings.append((0.23, 45, 22.5))
+    groups = []
+    for radius, spread, offset in rings:
+        anchors = []
+        for bearing in range(-45, 315, 45):
+            theta = math.radians(bearing + offset)
+            meters = target * radius * 1000
+            y, x = _offset_point(lat, lng, meters * math.cos(theta), meters * math.sin(theta))
+            anchors.append({"lng": x, "lat": y})
+        groups.append([(a, anchors[(i + spread // 45) % len(anchors)]) for i, a in enumerate(anchors)])
+    return groups
+
+
+def _sample_pairs(pairs: list[Pair], count: int) -> list[Pair]:
+    if count <= 1 or count >= len(pairs):
+        return pairs[:count]
+    return [pairs[round(i * (len(pairs) - 1) / (count - 1))] for i in range(count)]
+
+
+def _loop_pairs(lat: float, lng: float, target: float, limit: int, timed: bool = False) -> list[Pair]:
+    # Interleave radii so the budget isn't spent on a single neighbourhood.
+    groups = []
+    for scale in (1.0, 0.8, 1.2):
+        radius = target * scale
+        anchors = _generate_candidate_anchors(lat, lng, radius)
+        groups.append(_candidate_anchor_pairs(lat, lng, anchors, radius))
+    groups.append(_candidate_anchor_pairs(lat, lng, _directional_anchors(lat, lng, target), target))
+    # Duration alone is a weak predictor of radius. Sample all radii evenly.
+    if timed and target <= 6:
+        groups.extend(_short_loop_pairs(lat, lng, target, timed))
+    unique = {}
+    for pair in chain.from_iterable(zip_longest(*groups)):
+        if pair is None:
+            continue
+        a, b = pair
+        unique.setdefault((a["lng"], a["lat"], b["lng"], b["lat"]), pair)
+        if len(unique) >= _OSRM_CALL_BUDGET:
             break
-    if last_service_error is not None and not saw_osrm_response:
-        raise OSRMServiceUnavailable(
-            f"OSRM unavailable for mode={mode}: {last_service_error!r}"
-        )
-    return None
+    ranked = list(unique.values())
+    if timed or target > 6:
+        return ranked[:limit]
+
+    # Keep the leading pairs and sample the rest across all ranks. Taking only
+    # the top pairs loses many useful directions in dense neighbourhoods.
+    compact = [pair for ring in _short_loop_pairs(lat, lng, target, timed) for pair in ring]
+    slots = round(limit * len(compact) / _OSRM_CALL_BUDGET)
+    keep = min(8, limit - slots)
+    selected = ranked[:keep] + _sample_pairs(ranked[keep:], limit - slots - keep)
+    selected.extend(_sample_pairs(compact, slots))
+    unique.clear()
+    for a, b in selected + ranked:
+        unique.setdefault((a["lng"], a["lat"], b["lng"], b["lat"]), (a, b))
+    return list(unique.values())[:limit]
+
 
 async def _build_one_candidate(
     client: httpx.AsyncClient,
-    start_lng: float,
-    start_lat: float,
-    a: dict[str, Any],
-    b: dict[str, Any],
-    target_distance_km: float,
-    mode: str = "walk",
-    waypoints: list[tuple[float, float]] | None = None,
-) -> dict[str, Any] | None:
-    coord_list = [f"{start_lng},{start_lat}", f"{a['lng']},{a['lat']}", f"{b['lng']},{b['lat']}"]
-    if waypoints:
-        coord_list.extend([f"{w[0]},{w[1]}" for w in waypoints])
-    coords = ";".join(coord_list)
-
-    async with _osrm_semaphore:
-        try:
-            data = await _request_osrm_json(
-                client,
-                lambda base_url, profile: (
-                    f"{base_url.rstrip('/')}/trip/v1/{profile}/{coords}"
-                    "?roundtrip=true&source=first&destination=last"
-                    "&geometries=geojson&overview=full&steps=false"
-                ),
-                mode,
-            )
-
-            if not data or not data.get("trips"):
-                return None
-
-            trip = data["trips"][0]
-            total_distance = float(trip["distance"]) / 1000.0
-
-            # Hard reject candidates that are too far from requested distance
-            if total_distance < 0.70 * target_distance_km:
-                return None
-            if total_distance > 1.35 * target_distance_km:
-                return None
-
-            coords_out = trip.get("geometry", {}).get("coordinates", [])
-            polyline = [[float(c[0]), float(c[1])] for c in coords_out]
-            total_duration = int(round(float(trip["duration"]) / 60.0))
-            max_segment_km = _max_segment_km(polyline)
-            max_segment_threshold_km = _max_segment_threshold_km(mode, target_distance_km)
-            if max_segment_km > max_segment_threshold_km:
-                logger.warning(
-                    "loop_candidate_rejected: suspicious_jump "
-                    "mode=%s distance_km=%.2f "
-                    "max_segment_km=%.2f "
-                    "threshold_km=%.2f",
-                    mode, total_distance, max_segment_km, max_segment_threshold_km,
-                )
-                return None
-
-            score = _score_loop(
-                polyline=polyline,
-                loop_distance_km=total_distance,
-                target_distance_km=target_distance_km,
-                a_bearing_deg=float(a["bearing_deg"]),
-                b_bearing_deg=float(b["bearing_deg"]),
-                a_kind=str(a.get("kind", "")),
-                b_kind=str(b.get("kind", "")),
-            )
-
-            return {
-                "polyline": polyline,
-                "distance_km": round(total_distance, 2),
-                "duration_minutes": total_duration,
-                "source": f"osrm_{data['_resolved_profile']}_trip_loop",
-                "_score": score,
-                "_anchors": [a["name"], b["name"]],
-            }
-        except OSRMServiceUnavailable:
-            raise
-        except Exception as exc:
-            logger.warning("loop_candidate_failed: error=%r", exc)
-            return None
-
-
-async def _build_waypoint_loop_candidate(
-    client: httpx.AsyncClient,
-    start_lng: float,
-    start_lat: float,
-    target_distance_km: float,
-    mode: str = "walk",
-    waypoints: list[tuple[float, float]] | None = None,
-    strict_distance: bool = True,
-) -> dict[str, Any] | None:
-    if not waypoints:
+    endpoints: list[tuple[str, str]],
+    start: Point,
+    pair: Pair | None,
+    target: float,
+    mode: str,
+    stops: list[Point],
+    target_minutes: int | None = None,
+) -> dict | None:
+    if pair:
+        a, b = pair
+        points = [start, (a["lng"], a["lat"]), (b["lng"], b["lat"]), *stops]
+        service, options, source = "trip", "roundtrip=true&source=first&destination=last", "trip_loop"
+    else:
+        points = [start, *stops, start]
+        service, options, source = "route", "continue_straight=false", "route_waypoint_loop"
+    coords = ";".join(f"{lng},{lat}" for lng, lat in points)
+    data = await _request_osrm_json(
+        client, endpoints, f"/{service}/v1/{{profile}}/{coords}?{options}&geometries=geojson&overview=full&steps=false"
+    )
+    if data is None:
         return None
+    route = _read_route(data[service + "s"][0], f"osrm_{data['_resolved_profile']}_{source}")
+    distance = route["distance_km"]
+    actual = route["duration_minutes"] if target_minutes else distance
+    goal = target_minutes or target
+    if not 0.70 * goal <= actual <= 1.35 * goal:
+        return None
+    polyline = route["polyline"]
+    if _max_segment_km(polyline) > _max_segment_threshold_km(mode, target):
+        return None
+    if not _visits_stops(polyline, stops):
+        return None
+    route["_score"] = _score_loop(
+        polyline=polyline,
+        actual=actual,
+        target=goal,
+    )
+    route["distance_km"] = round(distance, 2)
+    return route
 
-    coord_list = [f"{start_lng},{start_lat}"]
-    coord_list.extend([f"{w[0]},{w[1]}" for w in waypoints])
-    coord_list.append(f"{start_lng},{start_lat}")
-    coords = ";".join(coord_list)
-    waypoint_corridor_km = 0.12
-
-    async with _osrm_semaphore:
-        try:
-            data = await _request_osrm_json(
-                client,
-                lambda base_url, profile: (
-                    f"{base_url.rstrip('/')}/route/v1/{profile}/{coords}"
-                    "?continue_straight=false"
-                    "&geometries=geojson&overview=full&steps=false"
-                ),
-                mode,
-            )
-
-            if not data or not data.get("routes"):
-                logger.warning("loop_waypoint_attempt: no OSRM route result")
-                return None
-
-            route = data["routes"][0]
-            total_distance = float(route["distance"]) / 1000.0
-            coords_out = route.get("geometry", {}).get("coordinates", [])
-            polyline = [[float(c[0]), float(c[1])] for c in coords_out]
-            total_duration = int(round(float(route["duration"]) / 60.0))
-            max_segment_km = _max_segment_km(polyline)
-            max_segment_threshold_km = _max_segment_threshold_km(mode, target_distance_km)
-            if max_segment_km > max_segment_threshold_km:
-                logger.warning(
-                    "loop_waypoint_attempt: rejected suspicious_jump "
-                    "distance_km=%.2f "
-                    "max_segment_km=%.2f "
-                    "threshold_km=%.2f",
-                    total_distance, max_segment_km, max_segment_threshold_km,
-                )
-                return None
-
-            missed_waypoints: list[str] = []
-            for waypoint_lng, waypoint_lat in waypoints:
-                dist_km = cached_places.distance_to_polyline_km(
-                    {"lat": float(waypoint_lat), "lng": float(waypoint_lng)},
-                    polyline,
-                )
-                if dist_km > waypoint_corridor_km:
-                    missed_waypoints.append(f"{waypoint_lng:.5f},{waypoint_lat:.5f}({dist_km:.2f}km)")
-
-            if missed_waypoints:
-                logger.warning(
-                    "loop_waypoint_attempt: rejected missed_waypoints missed=%s",
-                    missed_waypoints,
-                )
-                return None
-
-            if strict_distance:
-                if total_distance < 0.70 * target_distance_km:
-                    logger.warning(
-                        "loop_waypoint_attempt: rejected too_short "
-                        "distance_km=%.2f target_km=%.2f",
-                        total_distance, target_distance_km,
-                    )
-                    return None
-                if total_distance > 1.35 * target_distance_km:
-                    logger.warning(
-                        "loop_waypoint_attempt: rejected too_long "
-                        "distance_km=%.2f target_km=%.2f",
-                        total_distance, target_distance_km,
-                    )
-                    return None
-
-            logger.info(
-                "loop_waypoint_attempt: success "
-                "distance_km=%.2f target_km=%.2f waypoints=%d",
-                total_distance, target_distance_km, len(waypoints),
-            )
-
-            return {
-                "polyline": polyline,
-                "distance_km": round(total_distance, 2),
-                "duration_minutes": total_duration,
-                "source": f"osrm_{data['_resolved_profile']}_route_waypoint_loop",
-                "_score": abs(total_distance - target_distance_km),
-            }
-        except Exception as exc:
-            if isinstance(exc, OSRMServiceUnavailable):
-                raise
-            logger.warning("loop_waypoint_attempt: failed error=%r", exc)
-            return None
-
-
-# ─────────────────────────────────────────────────────────────
-# Public API
-# ─────────────────────────────────────────────────────────────
 
 async def generate_loop_variants(
     start_lng: float,
     start_lat: float,
     distance_km: float,
-    count: int = 3,
     mode: str = "walk",
-    waypoints: list[tuple[float, float]] | None = None,
-    strict_distance: bool = True,
-) -> list[dict[str, Any]]:
-    target = max(distance_km, _MIN_LOOP_KM)
-    anchors = _generate_candidate_anchors(start_lat, start_lng, target)
-    pairs = _candidate_anchor_pairs(start_lat, start_lng, anchors, target)
+    waypoints: list[Point] | None = None,
+    target_duration_minutes: int | None = None,
+) -> list[dict]:
+    endpoints = get_osrm_candidates(mode)
+    if not endpoints:
+        raise OSRMServiceUnavailable("No healthy routing endpoints.")
+    # Reserve a call for each possible fallback and the direct waypoint loop.
+    limit = _OSRM_CALL_BUDGET // len(endpoints)
+    jobs: list[Pair | None] = [None] if waypoints else []
+    jobs.extend(_loop_pairs(start_lat, start_lng, distance_km, limit - len(jobs), bool(target_duration_minutes)))
+    pending = iter(enumerate(jobs))
+    results = [None] * len(jobs)
+    malformed = 0
 
-    logger.info(
-        "generate_loop_variants: target_km=%.2f mode=%s waypoints=%d anchors=%d pairs=%d",
-        target, mode, 0 if not waypoints else len(waypoints), len(anchors), len(pairs),
-    )
+    async def worker() -> None:
+        nonlocal malformed
+        for index, pair in pending:
+            try:
+                results[index] = await _build_one_candidate(
+                    client,
+                    endpoints,
+                    (start_lng, start_lat),
+                    pair,
+                    distance_km,
+                    mode,
+                    waypoints or [],
+                    target_duration_minutes,
+                )
+            except (IndexError, KeyError, TypeError, ValueError, OverflowError):
+                malformed += 1
+                logger.warning("Skipping malformed OSRM loop", exc_info=True)
 
-    async with httpx.AsyncClient(timeout=ROUTE_TIMEOUT_S) as client:
-        pair_tasks = [
-            _build_one_candidate(client, start_lng, start_lat, a, b, target, mode, waypoints)
-            for a, b in pairs
-        ]
-        if waypoints:
-            pair_tasks.append(
-                _build_waypoint_loop_candidate(client, start_lng, start_lat, target, mode, waypoints, strict_distance=strict_distance)
-            )
-        results = await asyncio.gather(*pair_tasks, return_exceptions=False)
+    async with _osrm_client() as client:
+        try:
+            async with asyncio.TaskGroup() as group:
+                for _ in range(min(4, len(jobs))):
+                    group.create_task(worker())
+        except* OSRMServiceUnavailable as errors:
+            raise errors.exceptions[0] from None
 
-    valid_pairs = [r for r in results if r is not None]
-    valid_pairs.sort(key=lambda x: float(x.get("_score", 9999)))
+    routes = [route for route in results if route]
+    if not routes and malformed:
+        raise OSRMServiceUnavailable("Routing returned malformed loops.")
+    return sorted(routes, key=lambda route: route["_score"])
 
-    def _fmt(r: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "polyline": r["polyline"],
-            "distance_km": r["distance_km"],
-            "duration_minutes": r["duration_minutes"],
-            "source": r["source"],
-        }
-
-    if valid_pairs:
-        return [_fmt(r) for r in valid_pairs[: max(1, count)]]
-
-    if waypoints:
-        logger.warning("generate_loop_variants: no waypoint-respecting loop found")
-    else:
-        logger.warning("generate_loop_variants: all candidate loops rejected, returning no routes")
-    return []
 
 async def generate_a2b(
     start_lng: float,
@@ -652,55 +556,34 @@ async def generate_a2b(
     end_lng: float,
     end_lat: float,
     mode: str = "walk",
-    waypoints: list[tuple[float, float]] | None = None,
-) -> list[dict[str, Any]]:
-    # We request alternatives=true to give the user options
-    coord_list = [f"{start_lng},{start_lat}"]
-    if waypoints:
-        coord_list.extend([f"{w[0]},{w[1]}" for w in waypoints])
-    coord_list.append(f"{end_lng},{end_lat}")
-    coords_str = ";".join(coord_list)
-
-    async with httpx.AsyncClient(timeout=ROUTE_TIMEOUT_S) as client:
+    waypoints: list[Point] | None = None,
+) -> list[dict]:
+    points = [(start_lng, start_lat), *(waypoints or []), (end_lng, end_lat)]
+    coords = ";".join(f"{lng},{lat}" for lng, lat in points)
+    async with _osrm_client() as client:
+        data = await _request_osrm_json(
+            client,
+            get_osrm_candidates(mode),
+            f"/route/v1/{{profile}}/{coords}?geometries=geojson&overview=full&steps=false&alternatives=true",
+        )
+    if data is None:
+        return []
+    if not isinstance(data.get("routes"), list) or not data["routes"]:
+        raise OSRMServiceUnavailable("Missing alternatives in routing response.")
+    routes = []
+    malformed = False
+    for raw in data["routes"]:
         try:
-            data = await _request_osrm_json(
-                client,
-                lambda base_url, profile: (
-                    f"{base_url.rstrip('/')}/route/v1/{profile}/{coords_str}"
-                    "?geometries=geojson&overview=full&steps=false&alternatives=true"
-                ),
-                mode,
-            )
-
-            if not data or not data.get("routes"):
-                return []
-
-            out = []
-            for r in data["routes"]:
-                polyline = [[float(c[0]), float(c[1])] for c in r["geometry"]["coordinates"]]
-                dist_km = float(r["distance"]) / 1000.0
-                dur_min = int(round(float(r["duration"]) / 60.0))
-                max_segment_km = _max_segment_km(polyline)
-                max_segment_threshold_km = _max_segment_threshold_km(mode, dist_km)
-                if max_segment_km > max_segment_threshold_km:
-                    logger.warning(
-                        "a2b_candidate_rejected: suspicious_jump "
-                        "mode=%s distance_km=%.2f "
-                        "max_segment_km=%.2f "
-                        "threshold_km=%.2f",
-                        mode, dist_km, max_segment_km, max_segment_threshold_km,
-                    )
-                    continue
-
-                out.append({
-                    "polyline": polyline,
-                    "distance_km": round(dist_km, 2),
-                    "duration_minutes": dur_min,
-                    "source": f"osrm_{data['_resolved_profile']}_a2b",
-                })
-            return out
-        except OSRMServiceUnavailable:
-            raise
-        except Exception as exc:
-            logger.warning("a2b_route_failed: error=%r", exc)
-            return []
+            route = _read_route(raw, f"osrm_{data['_resolved_profile']}_a2b")
+        except (IndexError, KeyError, TypeError, ValueError, OverflowError):
+            malformed = True
+            logger.warning("Skipping malformed OSRM alternative", exc_info=True)
+            continue
+        if _max_segment_km(route["polyline"]) > _max_segment_threshold_km(mode, route["distance_km"]):
+            continue
+        if _visits_stops(route["polyline"], waypoints or []):
+            route["distance_km"] = round(route["distance_km"], 2)
+            routes.append(route)
+    if malformed and not routes:
+        raise OSRMServiceUnavailable("Routing returned malformed alternatives.")
+    return routes

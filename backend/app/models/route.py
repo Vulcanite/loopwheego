@@ -33,7 +33,7 @@ class RouteRequest(BaseModel):
     start_lng: float
     start_lat: float
     distance_km: float | None = Field(default=None, gt=0, le=100)
-    target_duration_minutes: int | None = Field(default=None, ge=15, le=360)
+    target_duration_minutes: int | None = Field(default=None, ge=18, le=360)
     appMode: AppMode = "fitness"
     mode: TransportMode = "walk"
     routeType: RouteType = "loop"
@@ -42,6 +42,16 @@ class RouteRequest(BaseModel):
     waypoints: list[tuple[float, float]] | None = Field(default=None, max_length=5)
     poi_categories: list[ExplorerCategory] | None = Field(default=None, max_length=10)
     max_routes: int | None = Field(default=None, ge=1, le=4)
+
+    @model_validator(mode="after")
+    def validate_duration(self) -> "RouteRequest":
+        if self.target_duration_minutes is not None:
+            if self.appMode != "explorer" or self.routeType != "loop":
+                raise ValueError("target_duration_minutes is only supported for Explorer loops")
+            minimum = 18 if self.mode == "cycle" else 40
+            if self.target_duration_minutes < minimum:
+                raise ValueError(f"target_duration_minutes must be at least {minimum} for {self.mode}")
+        return self
 
     @model_validator(mode="after")
     def validate_singapore_coords(self) -> "RouteRequest":
@@ -72,6 +82,8 @@ class RouteResponse(BaseModel):
 class MultiRouteResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
     routes: list[RouteResponse]
+    # Explorer routes are still usable when the places lookup fails.
+    places_unavailable: bool = False
 
 
 class GPXRequest(BaseModel):
