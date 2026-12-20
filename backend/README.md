@@ -1,5 +1,10 @@
 # LoopWheeGo — Backend
 
+> **Source available for reference.** You can use the hosted app and build
+> your own implementation of its ideas. Reusing new LoopWheeGo code requires
+> written permission. See the [central license](https://github.com/Vulcanite/loopwheego/blob/main/LICENSE)
+> and [component notice](LICENSE). [Earlier MIT grants](MIT-NOTICE.txt) remain in effect.
+
 FastAPI backend for LoopWheeGo, a walking and cycling route planner for Singapore. It generates closed-loop and A-to-B routes via self-hosted OSRM, ranks nearby POIs from OpenStreetMap, and exports GPX. Bounds checks, the places cache, and hawker-centre categories are Singapore-specific by design — this is not a general-purpose worldwide router.
 
 ## Tech Stack
